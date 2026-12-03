@@ -291,6 +291,13 @@ export async function processCompletedOrUpdatedAttempt({
     recording_next_retry_at_ms: recordingNextRetryAtMs,
     recording_retention_until: recordingRetentionUntil,
     recording_error: recordingError,
+    consent_status:
+      callStatus === 'consent_declined'
+        ? 'declined'
+        : finalVars?.recording_consent_confirmed === true ||
+            String(finalVars?.recording_consent_confirmed || '').toLowerCase() === 'true'
+          ? 'granted'
+          : screeningData.consent_status || 'pending',
     estimated_cost_inr: cost.totalCostInr,
     estimated_cost_breakdown: cost,
     ...(shouldRecordUsage ? { usage_finalized: true } : {}),

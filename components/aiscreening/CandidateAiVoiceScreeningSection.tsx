@@ -223,16 +223,20 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
     [screenings]
   );
 
-  const consentGranted =
-    localConsentGranted || candidate.aiCallConsentStatus === 'granted';
+  const normalizedConsentStatus = localConsentGranted
+    ? 'granted'
+    : String(candidate.aiCallConsentStatus || 'pending').toLowerCase();
+  const consentDeclined =
+    normalizedConsentStatus === 'declined' || normalizedConsentStatus === 'revoked';
+  const consentGranted = normalizedConsentStatus === 'granted';
 
   const eligibilityLabel = useMemo(() => {
     if (!activeJob?.id) return { ok: false, text: 'Select Job First' };
     if (!hasValidPhone) return { ok: false, text: 'Missing / Invalid Phone' };
-    if (!consentGranted) return { ok: false, text: 'Consent Required' };
+    if (consentDeclined) return { ok: false, text: 'Consent Declined' };
     if (hasActiveCall) return { ok: false, text: 'Call In Progress' };
     return { ok: true, text: 'Eligible for AI Call' };
-  }, [activeJob?.id, hasValidPhone, consentGranted, hasActiveCall]);
+  }, [activeJob?.id, hasValidPhone, consentDeclined, hasActiveCall]);
 
   const handleOpenCallConfirmation = async () => {
     if (!activeJob?.id) {
@@ -300,10 +304,6 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
 
   const handleSaveDocumentedConsent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!consentNote.trim()) {
-      messageBox.showWarning('Please provide a brief consent reference note (e.g., email/portal opt-in confirmation).');
-      return;
-    }
     setSavingConsent(true);
     try {
       await recordDocumentedAiConsent({
@@ -311,7 +311,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
         jobId: activeJob?.id,
         candidateEmail: candidate.email,
         method: consentMethod,
-        note: consentNote.trim(),
+        note: consentNote.trim() || 'Verified by recruiter',
       });
       setLocalConsentGranted(true);
       consentDialogRef.current?.close();
@@ -368,17 +368,6 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          {!consentGranted && (
-            <button
-              type="button"
-              onClick={() => consentDialogRef.current?.showModal()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs font-semibold hover:bg-amber-100 dark:hover:bg-amber-500/20 transition-colors cursor-pointer"
-            >
-              <ShieldCheck size={13} />
-              <span>Log Consent</span>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={handleOpenCallConfirmation}
@@ -465,9 +454,21 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
 
         <div className="p-2.5 rounded-lg bg-white/90 dark:bg-white/[0.03] border border-gray-200 dark:border-white/[0.08]">
           <span className="text-[10px] uppercase font-bold text-gray-400 block">Call &amp; Recording Consent</span>
-          <span className={`font-bold flex items-center gap-1 mt-0.5 ${consentGranted ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
-            {consentGranted ? <CheckCircle2 size={12} /> : <AlertTriangle size={12} />}
-            <span>{consentGranted ? 'Granted & Logged' : 'Consent Required'}</span>
+          <span
+            className={`font-bold flex items-center gap-1 mt-0.5 ${
+              consentDeclined
+                ? 'text-rose-600 dark:text-rose-400'
+                : 'text-emerald-600 dark:text-emerald-400'
+            }`}
+          >
+            {consentDeclined ? <AlertTriangle size={12} /> : <CheckCircle2 size={12} />}
+            <span>
+              {consentDeclined
+                ? 'Declined / Revoked'
+                : consentGranted
+                  ? 'Granted & Logged'
+                  : 'Verbal Consent on Call'}
+            </span>
           </span>
         </div>
 
@@ -671,8 +672,20 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                 </div>
                 <div className="p-3 rounded-xl border border-gray-200 dark:border-white/10 bg-gray-50/70 dark:bg-white/[0.02]">
                   <span className="text-[10px] uppercase font-bold text-gray-400 block">Consent Status</span>
-                  <span className={`font-bold mt-0.5 block ${previewData.consent.status === 'granted' ? 'text-emerald-600' : 'text-rose-600'}`}>
-                    {previewData.consent.status === 'granted' ? 'Granted (AI Call & Recording)' : `Not Granted (${previewData.consent.status})`}
+                  <span
+                    className={`font-bold mt-0.5 block ${
+                      previewData.consent.status === 'declined' ||
+                      previewData.consent.status === 'revoked'
+                        ? 'text-rose-600'
+                        : 'text-emerald-600'
+                    }`}
+                  >
+                    {previewData.consent.status === 'granted'
+                      ? 'Granted (AI Call & Recording)'
+                      : previewData.consent.status === 'declined' ||
+                          previewData.consent.status === 'revoked'
+                        ? `Declined (${previewData.consent.status})`
+                        : 'Verbal Consent on Call'}
                   </span>
                 </div>
                 <div className="p-3 rounded-xl border border-gray-200 dark:border-white/10 bg-gray-50/70 dark:bg-white/[0.02]">
@@ -787,11 +800,10 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
 
             <div>
               <label className="text-[10px] uppercase font-bold text-gray-500 block mb-1">
-                Verification Reference / Note *
+                Verification Reference / Note (Optional)
               </label>
               <textarea
                 rows={3}
-                required
                 value={consentNote}
                 onChange={(e) => setConsentNote(e.target.value)}
                 placeholder="e.g. Candidate confirmed via WhatsApp/email on 03 Dec to receive AI screening call & recording."

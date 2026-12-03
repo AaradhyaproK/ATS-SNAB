@@ -283,12 +283,20 @@ export async function validateCallEligibility({
   }
 
   const consent = await resolveConsentStatus(db, candidate, candidateId);
-  if (consent.status !== 'granted') {
+  if (consent.status === 'declined' || consent.status === 'revoked') {
     throw new HttpError(
       403,
-      consent.status === 'declined' || consent.status === 'revoked'
-        ? 'Candidate declined or revoked AI voice screening and call recording consent.'
-        : 'Documented candidate consent for AI phone screening and call recording is required before placing a call.',
+      'Candidate declined or revoked AI voice screening and call recording consent.',
+      'CONSENT_DECLINED'
+    );
+  }
+
+  const requirePreCallConsent =
+    String(process.env.SARVAM_REQUIRE_PRECALL_CONSENT || '').toLowerCase() === 'true';
+  if (requirePreCallConsent && consent.status !== 'granted') {
+    throw new HttpError(
+      403,
+      'Documented candidate consent for AI phone screening and call recording is required before placing a call.',
       'CONSENT_REQUIRED'
     );
   }

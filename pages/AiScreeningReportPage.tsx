@@ -994,8 +994,21 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
                         {extracted?.current_location || screening.context_summary?.job_location}
                       </span>
                     )}
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/25 text-emerald-900 dark:text-emerald-300 font-semibold">
-                      <ShieldCheck size={12} /> Consent: {screening.consent_status}
+                    <span
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border font-semibold ${
+                        screening.consent_status === 'declined' ||
+                        screening.consent_status === 'revoked'
+                          ? 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-900 dark:text-rose-300'
+                          : 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-900 dark:text-emerald-300'
+                      }`}
+                    >
+                      <ShieldCheck size={12} /> Consent:{' '}
+                      {screening.consent_status === 'granted'
+                        ? 'Granted'
+                        : screening.consent_status === 'declined' ||
+                            screening.consent_status === 'revoked'
+                          ? 'Declined'
+                          : 'Verbal (On Call)'}
                     </span>
                   </div>
                 </div>

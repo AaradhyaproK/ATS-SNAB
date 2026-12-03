@@ -403,17 +403,53 @@ test('Scenario 12 & Security: Blocks cross-recruiter access, missing consent, in
     },
   });
 
+  // Default behavior: pending candidates are eligible pre-call (verbal consent captured on call),
+  // while declined/revoked candidates remain blocked.
+  const pendingAllowed = await validateCallEligibility({
+    db,
+    actor: { uid: 'rec_1', teamId: 'team_1' },
+    candidate: { id: 'cand_1', name: 'Pending Consent', phone: '9876543210', aiCallConsentStatus: 'pending' },
+    candidateId: 'cand_1',
+    job: { id: 'job_1', title: 'React Dev' },
+    jobId: 'job_1',
+  });
+  assert.equal(pendingAllowed.e164Phone, '+919876543210');
+  assert.equal(pendingAllowed.consent.status, 'pending');
+
   await assert.rejects(
     validateCallEligibility({
       db,
       actor: { uid: 'rec_1', teamId: 'team_1' },
-      candidate: { id: 'cand_1', name: 'No Consent', phone: '9876543210', aiCallConsentStatus: 'pending' },
-      candidateId: 'cand_1',
+      candidate: { id: 'cand_declined', name: 'Declined', phone: '9876543210', aiCallConsentStatus: 'declined' },
+      candidateId: 'cand_declined',
       job: { id: 'job_1', title: 'React Dev' },
       jobId: 'job_1',
     }),
-    (err) => err.code === 'CONSENT_REQUIRED'
+    (err) => err.code === 'CONSENT_DECLINED'
   );
+
+  // Strict pre-call consent mode still blocks pending candidates when enabled
+  const prevStrictConsent = process.env.SARVAM_REQUIRE_PRECALL_CONSENT;
+  process.env.SARVAM_REQUIRE_PRECALL_CONSENT = 'true';
+  try {
+    await assert.rejects(
+      validateCallEligibility({
+        db,
+        actor: { uid: 'rec_1', teamId: 'team_1' },
+        candidate: { id: 'cand_1', name: 'No Consent', phone: '9876543210', aiCallConsentStatus: 'pending' },
+        candidateId: 'cand_1',
+        job: { id: 'job_1', title: 'React Dev' },
+        jobId: 'job_1',
+      }),
+      (err) => err.code === 'CONSENT_REQUIRED'
+    );
+  } finally {
+    if (prevStrictConsent === undefined) {
+      delete process.env.SARVAM_REQUIRE_PRECALL_CONSENT;
+    } else {
+      process.env.SARVAM_REQUIRE_PRECALL_CONSENT = prevStrictConsent;
+    }
+  }
 
   await assert.rejects(
     validateCallEligibility({

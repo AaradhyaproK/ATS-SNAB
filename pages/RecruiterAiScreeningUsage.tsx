@@ -1812,7 +1812,10 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                             <PhoneOff size={14} /> Call Blocked
                           </span>
                           {previewData.blockingReasons.some(
-                            (r) => r.code === 'NO_CONSENT' || r.code === 'NOT_GRANTED'
+                            (r) =>
+                              r.code === 'CONSENT_REQUIRED' ||
+                              r.code === 'NO_CONSENT' ||
+                              r.code === 'NOT_GRANTED'
                           ) && (
                             <button
                               type="button"
@@ -1838,11 +1841,28 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                     )}
 
                     <div className="p-3 rounded-xl bg-[#F8F9F5] border border-[#E4E7DC] space-y-2">
-                      <div className="flex items-center justify-between font-bold text-[#111215]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#111215]">
                         <span>Personalized Screening Questions ({previewData.questions.length})</span>
-                        <span className="font-mono text-[11px] text-[#575A51]">
-                          {previewData.candidateSummary.phone}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              previewData.consent?.status === 'declined' ||
+                              previewData.consent?.status === 'revoked'
+                                ? 'bg-rose-100 text-rose-700'
+                                : 'bg-emerald-100 text-emerald-800'
+                            }`}
+                          >
+                            {previewData.consent?.status === 'granted'
+                              ? 'Consent Granted'
+                              : previewData.consent?.status === 'declined' ||
+                                  previewData.consent?.status === 'revoked'
+                                ? 'Consent Declined'
+                                : 'Verbal Consent on Call'}
+                          </span>
+                          <span className="font-mono text-[11px] text-[#575A51]">
+                            {previewData.candidateSummary.phone}
+                          </span>
+                        </div>
                       </div>
                       <ol className="list-decimal pl-4 space-y-1 text-[11px] text-[#383A33]">
                         {previewData.questions.map((q) => (
