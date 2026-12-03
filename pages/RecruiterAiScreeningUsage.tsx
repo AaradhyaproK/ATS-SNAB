@@ -1,34 +1,101 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
+  ArrowUpDown,
   Award,
+  Check,
   CheckCircle2,
   Clock,
   DollarSign,
   ExternalLink,
-  FileAudio,
+  Filter,
   Loader2,
+  Pause,
   PhoneCall,
+  Play,
   RefreshCw,
+  Search,
+  Share2,
   ShieldCheck,
+  Volume2,
+  X,
 } from 'lucide-react';
 import {
   AiScreeningUsageResponse,
+  createOrGetAiScreeningShareToken,
+  fetchAiScreeningRecordingBlobUrl,
+  getAiScreeningRecordingSignedUrl,
   getAiScreeningUsage,
+  submitAiScreeningReview,
 } from '../services/aiScreeningService';
+import type { AiScreeningRecord, AiScreeningRecruiterDecision } from '../types';
+import { useMessageBox } from '../components/MessageBox';
 
 function formatMinutes(seconds = 0) {
   const mins = (Number(seconds) || 0) / 60;
   return `${mins.toFixed(1)} min`;
 }
 
+function formatCallDuration(seconds = 0) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}m ${secs.toString().padStart(2, '0')}s`;
+}
+
+function displayCallLanguage(call: AiScreeningRecord) {
+  const det = String(call.detected_language || '').trim();
+  if (det && det.toLowerCase() !== 'unknown') return det;
+  return call.language || 'English';
+}
+
+type SortOption =
+  | 'newest'
+  | 'oldest'
+  | 'score_desc'
+  | 'score_asc'
+  | 'duration_desc'
+  | 'name_asc';
+
+type ScoreFilterOption = 'all' | 'strong' | 'promising' | 'low' | 'not_evaluated';
+
 export const RecruiterAiScreeningUsage: React.FC = () => {
   const navigate = useNavigate();
+  const messageBox = useMessageBox();
+  const searchInputId = useId();
+  const statusFilterId = useId();
+  const scoreFilterId = useId();
+  const decisionFilterId = useId();
+  const sortSelectId = useId();
+  const miniScrubberId = useId();
+
   const [usage, setUsage] = useState<AiScreeningUsageResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>('');
+  const [copiedCallId, setCopiedCallId] = useState<string>('');
+  const [savingDecisionId, setSavingDecisionId] = useState<string>('');
+
+  // Inline table audio player state
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const cachedAudioUrlsRef = useRef<Record<string, { url: string; isBlob: boolean }>>({});
+  const [playingCall, setPlayingCall] = useState<AiScreeningRecord | null>(null);
+  const [audioLoadingId, setAudioLoadingId] = useState<string>('');
+  const [audioSrc, setAudioSrc] = useState<string>('');
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [duration, setDuration] = useState<number>(0);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [audioError, setAudioError] = useState<string>('');
+
+  // Search, Filter & Sort state
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [scoreFilter, setScoreFilter] = useState<ScoreFilterOption>('all');
+  const [decisionFilter, setDecisionFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<SortOption>('newest');
 
   const loadUsage = async () => {
     setLoading(true);
@@ -46,6 +113,308 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   useEffect(() => {
     loadUsage();
   }, []);
+
+  useEffect(() => {
+    return () => {
+      Object.values(cachedAudioUrlsRef.current).forEach((entry) => {
+        if (entry?.isBlob && entry.url) {
+          URL.revokeObjectURL(entry.url);
+        }
+      });
+      cachedAudioUrlsRef.current = {};
+    };
+  }, []);
+
+  const filteredAndSortedCalls = useMemo(() => {
+    const list = usage?.recentCalls || [];
+    const q = searchQuery.trim().toLowerCase();
+
+    const filtered = list.filter((call) => {
+      if (q) {
+        const hay = [
+          call.candidate_name,
+          call.candidate_phone,
+          call.candidate_email,
+          call.job_title,
+          call.company_name,
+          call.id,
+          displayCallLanguage(call),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+
+      if (statusFilter !== 'all') {
+        if (statusFilter === 'in_progress') {
+          if (!['initiated', 'ringing', 'in_progress'].includes(call.call_status)) return false;
+        } else if (call.call_status !== statusFilter) {
+          return false;
+        }
+      }
+
+      if (decisionFilter !== 'all') {
+        if (decisionFilter === 'pending') {
+          if (call.recruiter_decision) return false;
+        } else if (call.recruiter_decision !== decisionFilter) {
+          return false;
+        }
+      }
+
+      if (scoreFilter !== 'all') {
+        const sc = call.scorecard_json;
+        const evaluated = Boolean(
+          sc && sc.score_band !== 'Not Evaluated' && sc.scorer !== 'not_evaluated'
+        );
+        const val = evaluated ? Number(sc?.overall_score || 0) : -1;
+        if (scoreFilter === 'not_evaluated' && evaluated) return false;
+        if (scoreFilter === 'strong' && (!evaluated || val < 7.5)) return false;
+        if (scoreFilter === 'promising' && (!evaluated || val < 5.5 || val >= 7.5)) return false;
+        if (scoreFilter === 'low' && (!evaluated || val >= 5.5)) return false;
+      }
+
+      return true;
+    });
+
+    const getScore = (call: AiScreeningRecord) => {
+      const sc = call.scorecard_json;
+      if (!sc || sc.score_band === 'Not Evaluated' || sc.scorer === 'not_evaluated') return null;
+      return Number(sc.overall_score || 0);
+    };
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      switch (sortBy) {
+        case 'oldest':
+          return (a.created_at_ms || 0) - (b.created_at_ms || 0);
+        case 'score_desc': {
+          const sa = getScore(a) ?? -1;
+          const sb = getScore(b) ?? -1;
+          return sb - sa || (b.created_at_ms || 0) - (a.created_at_ms || 0);
+        }
+        case 'score_asc': {
+          const sa = getScore(a) ?? 999;
+          const sb = getScore(b) ?? 999;
+          return sa - sb || (b.created_at_ms || 0) - (a.created_at_ms || 0);
+        }
+        case 'duration_desc':
+          return (Number(b.call_duration) || 0) - (Number(a.call_duration) || 0);
+        case 'name_asc':
+          return String(a.candidate_name || '').localeCompare(String(b.candidate_name || ''));
+        case 'newest':
+        default:
+          return (b.created_at_ms || 0) - (a.created_at_ms || 0);
+      }
+    });
+
+    return sorted;
+  }, [usage?.recentCalls, searchQuery, statusFilter, scoreFilter, decisionFilter, sortBy]);
+
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) ||
+    statusFilter !== 'all' ||
+    scoreFilter !== 'all' ||
+    decisionFilter !== 'all' ||
+    sortBy !== 'newest';
+
+  const handleResetFilters = () => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    setScoreFilter('all');
+    setDecisionFilter('all');
+    setSortBy('newest');
+  };
+
+  const handleCopyCallShareLink = async (
+    e: React.MouseEvent,
+    call: AiScreeningRecord
+  ) => {
+    e.stopPropagation();
+    try {
+      let token = call.share_token;
+      if (!token) {
+        const res = await createOrGetAiScreeningShareToken(call.id);
+        token = res.share_token;
+        setUsage((prev) =>
+          prev
+            ? {
+                ...prev,
+                recentCalls: prev.recentCalls.map((item) =>
+                  item.id === call.id
+                    ? { ...item, share_token: token, share_enabled: true }
+                    : item
+                ),
+              }
+            : prev
+        );
+      }
+      const shareUrl = `${window.location.origin}/ai-screening-report/${token}`;
+      await navigator.clipboard.writeText(shareUrl);
+      setCopiedCallId(call.id);
+      messageBox.showSuccess(
+        `Public read-only report link copied for ${call.candidate_name}. Anyone with the link can view it.`
+      );
+      window.setTimeout(() => {
+        setCopiedCallId((prev) => (prev === call.id ? '' : prev));
+      }, 2200);
+    } catch (err: any) {
+      messageBox.showError(err?.message || 'Unable to generate share link.');
+    }
+  };
+
+  const handleDecisionChange = async (
+    call: AiScreeningRecord,
+    nextVal: string
+  ) => {
+    const decision = (nextVal || null) as AiScreeningRecruiterDecision | null;
+    setSavingDecisionId(call.id);
+    try {
+      const res = await submitAiScreeningReview(call.id, { decision });
+      setUsage((prev) =>
+        prev
+          ? {
+              ...prev,
+              recentCalls: prev.recentCalls.map((item) =>
+                item.id === call.id ? res.screening : item
+              ),
+            }
+          : prev
+      );
+      messageBox.showSuccess(
+        decision
+          ? `Decision updated to "${decision}" for ${call.candidate_name}.`
+          : `Decision cleared for ${call.candidate_name}.`
+      );
+    } catch (err: any) {
+      messageBox.showError(err?.message || 'Failed to update recruiter decision.');
+    } finally {
+      setSavingDecisionId('');
+    }
+  };
+
+  const handleToggleInlineAudio = async (
+    e: React.MouseEvent,
+    call: AiScreeningRecord
+  ) => {
+    e.stopPropagation();
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    // Toggle play/pause if same call is already loaded
+    if (playingCall?.id === call.id && audioSrc) {
+      setAudioError('');
+      if (!audio.paused) {
+        audio.pause();
+        setIsPlaying(false);
+      } else {
+        try {
+          audio.playbackRate = playbackRate;
+          await audio.play();
+          setIsPlaying(true);
+        } catch (err: any) {
+          setAudioError(err?.message || 'Unable to resume recording playback.');
+        }
+      }
+      return;
+    }
+
+    setAudioError('');
+    setAudioLoadingId(call.id);
+    setPlayingCall(call);
+    setCurrentTime(0);
+    setDuration(call.recording_duration_seconds || call.call_duration || 0);
+
+    try {
+      let cached = cachedAudioUrlsRef.current[call.id];
+      if (!cached?.url) {
+        try {
+          const signed = await getAiScreeningRecordingSignedUrl(call.id, false);
+          if (signed?.signedUrl) {
+            cached = { url: signed.signedUrl, isBlob: false };
+          }
+        } catch {
+          // Fall back to authenticated proxy stream
+        }
+
+        if (!cached?.url) {
+          const blobUrl = await fetchAiScreeningRecordingBlobUrl(call.id, false);
+          cached = { url: blobUrl, isBlob: true };
+        }
+        cachedAudioUrlsRef.current[call.id] = cached;
+      }
+
+      setAudioSrc(cached.url);
+      audio.src = cached.url;
+      audio.playbackRate = playbackRate;
+      audio.load();
+      await audio.play();
+      setIsPlaying(true);
+    } catch (err: any) {
+      setIsPlaying(false);
+      setAudioError(err?.message || 'Unable to play call recording.');
+    } finally {
+      setAudioLoadingId('');
+    }
+  };
+
+  const handleInlineAudioError = async () => {
+    if (!playingCall) return;
+    const existing = cachedAudioUrlsRef.current[playingCall.id];
+    if (existing?.isBlob) {
+      setAudioError('Failed to decode WAV recording.');
+      setIsPlaying(false);
+      return;
+    }
+
+    setAudioLoadingId(playingCall.id);
+    try {
+      const blobUrl = await fetchAiScreeningRecordingBlobUrl(playingCall.id, false);
+      cachedAudioUrlsRef.current[playingCall.id] = { url: blobUrl, isBlob: true };
+      setAudioSrc(blobUrl);
+      if (audioRef.current) {
+        audioRef.current.src = blobUrl;
+        audioRef.current.playbackRate = playbackRate;
+        audioRef.current.load();
+        await audioRef.current.play();
+        setIsPlaying(true);
+      }
+      setAudioError('');
+    } catch (err: any) {
+      setAudioError(err?.message || 'Unable to load WAV recording.');
+      setIsPlaying(false);
+    } finally {
+      setAudioLoadingId('');
+    }
+  };
+
+  const handleInlineSeek = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const next = Number(e.target.value);
+    if (audioRef.current) {
+      audioRef.current.currentTime = next;
+      setCurrentTime(next);
+    }
+  };
+
+  const handleInlineSpeed = (rate: number) => {
+    setPlaybackRate(rate);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = rate;
+    }
+  };
+
+  const handleCloseInlinePlayer = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute('src');
+      audioRef.current.load();
+    }
+    setIsPlaying(false);
+    setPlayingCall(null);
+    setAudioSrc('');
+    setCurrentTime(0);
+    setAudioError('');
+  };
 
   const dailyPct = usage
     ? Math.min(
@@ -67,19 +436,18 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2 mb-1">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-700 bg-emerald-100 px-2.5 py-0.5 rounded-full border border-emerald-200">
-                <PhoneCall size={12} /> Sarvam Pay-as-you-go
-              </span>
-              <span className="text-[11px] font-mono text-[#73766C]">
-                {usage?.monthKey || ''}
-              </span>
-            </div>
+            {usage?.monthKey && (
+              <div className="mb-1">
+                <span className="text-[11px] font-mono text-[#575A51]">
+                  Billing Cycle: {usage.monthKey}
+                </span>
+              </div>
+            )}
             <h1 className="text-2xl font-black tracking-tight text-[#111215]">
               AI Voice Screening Usage &amp; Cost Controls
             </h1>
             <p className="text-xs text-[#575A51] mt-1">
-              Track daily and monthly outbound call quotas, connected minutes, and estimated Sarvam + telephony spend.
+              Track daily and monthly outbound call quotas, connected minutes, and estimated AI voice + telephony spend.
             </p>
           </div>
 
@@ -112,7 +480,10 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
           <div className="p-3.5 rounded-2xl border border-emerald-200 bg-emerald-50 text-emerald-900 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2">
               <CheckCircle2 size={16} className="text-emerald-600" />
-              <span className="font-bold">Sarvam Outbound Telephony &amp; Analytics API Configured</span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-xs">
+                <span className="h-2 w-2 rounded-full bg-emerald-600" />
+                Connected
+              </span>
             </div>
             <span className="text-[11px] font-mono text-emerald-700">
               Max call: {Math.round(usage.limits.maxDurationSeconds / 60)}m • Duplicate guard: {usage.limits.duplicateWindowMinutes}m • Retention: {usage.limits.retentionDays}d
@@ -178,7 +549,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   ₹{Number(usage.monthly.avg_cost_per_candidate_inr || 0).toFixed(2)}
                 </div>
                 <p className="text-[11px] text-[#73766C]">
-                  Rate basis: ₹{usage.limits.sarvamCostPerMinInr}/min Sarvam + ₹{usage.limits.telephonyCostPerMinInr}/min telephony
+                  Rate basis: ₹{usage.limits.sarvamCostPerMinInr}/min AI voice + ₹{usage.limits.telephonyCostPerMinInr}/min telephony
                 </p>
               </div>
 
@@ -200,7 +571,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
             <div className="rounded-2xl border border-[#E4E7DC] bg-white p-5 flex flex-wrap items-center justify-between gap-4 text-xs shadow-2xs">
               <div className="flex items-center gap-2 font-bold text-[#111215]">
                 <ShieldCheck size={16} className="text-emerald-600" />
-                <span>Active Cost &amp; Safety Guardrails (Pay-as-you-go)</span>
+                <span>Active Cost &amp; Safety Guardrails</span>
               </div>
               <div className="flex flex-wrap gap-3 text-[11px] text-[#575A51]">
                 <span>• Explicit Recruiter Confirmation Required</span>
@@ -213,14 +584,241 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
             {/* Recent Calls Table */}
             <div className="rounded-2xl border border-[#E4E7DC] bg-white overflow-hidden shadow-2xs">
-              <div className="px-5 py-4 border-b border-[#E4E7DC] flex items-center justify-between">
+              <div className="px-5 py-4 border-b border-[#E4E7DC] flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-[#111215]">Recent Outbound AI Screening Calls</h2>
-                <span className="text-xs text-[#73766C]">{usage.recentCalls.length} recent records</span>
+                <span className="text-xs text-[#575A51] font-medium">
+                  Showing {filteredAndSortedCalls.length} of {usage.recentCalls.length} records
+                </span>
               </div>
+
+              {/* Search, Filter & Sort Toolbar */}
+              <div className="px-5 py-3.5 bg-[#F8F9F5] border-b border-[#E4E7DC] flex flex-wrap items-end gap-3">
+                <div className="flex-1 min-w-[210px]">
+                  <label
+                    htmlFor={searchInputId}
+                    className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                  >
+                    Search Calls
+                  </label>
+                  <div className="relative">
+                    <Search
+                      size={13}
+                      className="absolute left-3 top-1/2 -translate-y-1/2 text-[#575A51] pointer-events-none"
+                    />
+                    <input
+                      id={searchInputId}
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Candidate, phone, job, language, ID..."
+                      className="w-full h-9 pl-8 pr-3 rounded-xl border border-[#E4E7DC] bg-white text-xs font-medium text-[#111215] outline-none focus:border-emerald-600"
+                    />
+                  </div>
+                </div>
+
+                <div className="min-w-[140px]">
+                  <label
+                    htmlFor={statusFilterId}
+                    className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                  >
+                    Call Status
+                  </label>
+                  <select
+                    id={statusFilterId}
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#E4E7DC] bg-white text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer"
+                  >
+                    <option value="all">All Statuses</option>
+                    <option value="completed">Completed</option>
+                    <option value="connected">Connected</option>
+                    <option value="in_progress">In Progress</option>
+                    <option value="no_answer">No Answer</option>
+                    <option value="busy">Busy</option>
+                    <option value="failed">Failed</option>
+                    <option value="consent_declined">Consent Declined</option>
+                  </select>
+                </div>
+
+                <div className="min-w-[145px]">
+                  <label
+                    htmlFor={scoreFilterId}
+                    className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                  >
+                    Score Band
+                  </label>
+                  <select
+                    id={scoreFilterId}
+                    value={scoreFilter}
+                    onChange={(e) => setScoreFilter(e.target.value as ScoreFilterOption)}
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#E4E7DC] bg-white text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer"
+                  >
+                    <option value="all">All Scores</option>
+                    <option value="strong">Strong Match (7.5+)</option>
+                    <option value="promising">Promising (5.5–7.4)</option>
+                    <option value="low">Needs Review (&lt;5.5)</option>
+                    <option value="not_evaluated">Not Evaluated</option>
+                  </select>
+                </div>
+
+                <div className="min-w-[145px]">
+                  <label
+                    htmlFor={decisionFilterId}
+                    className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                  >
+                    Decision
+                  </label>
+                  <select
+                    id={decisionFilterId}
+                    value={decisionFilter}
+                    onChange={(e) => setDecisionFilter(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#E4E7DC] bg-white text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer"
+                  >
+                    <option value="all">All Decisions</option>
+                    <option value="pending">Pending</option>
+                    <option value="Shortlist">Shortlist</option>
+                    <option value="Schedule interview">Schedule interview</option>
+                    <option value="Needs review">Needs review</option>
+                    <option value="Not proceeding">Not proceeding</option>
+                  </select>
+                </div>
+
+                <div className="min-w-[160px]">
+                  <label
+                    htmlFor={sortSelectId}
+                    className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <ArrowUpDown size={10} /> Sort By
+                    </span>
+                  </label>
+                  <select
+                    id={sortSelectId}
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as SortOption)}
+                    className="w-full h-9 px-2.5 rounded-xl border border-[#E4E7DC] bg-white text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer"
+                  >
+                    <option value="newest">Newest First</option>
+                    <option value="oldest">Oldest First</option>
+                    <option value="score_desc">Highest Score (/10)</option>
+                    <option value="score_asc">Lowest Score (/10)</option>
+                    <option value="duration_desc">Longest Duration</option>
+                    <option value="name_asc">Candidate Name (A–Z)</option>
+                  </select>
+                </div>
+
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="h-9 px-3 rounded-xl border border-[#E4E7DC] bg-white hover:bg-[#F0F2EB] text-xs font-bold text-[#111215] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <X size={13} />
+                    <span>Reset</span>
+                  </button>
+                )}
+              </div>
+
+              <audio
+                ref={audioRef}
+                preload="metadata"
+                onError={handleInlineAudioError}
+                onTimeUpdate={() => setCurrentTime(audioRef.current?.currentTime || 0)}
+                onLoadedMetadata={() => {
+                  if (audioRef.current) {
+                    audioRef.current.playbackRate = playbackRate;
+                    if (Number.isFinite(audioRef.current.duration) && audioRef.current.duration > 0) {
+                      setDuration(audioRef.current.duration);
+                    }
+                  }
+                }}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onEnded={() => setIsPlaying(false)}
+              />
+
+              {playingCall && (
+                <div className="px-5 py-3 bg-emerald-50 border-b border-emerald-200 flex flex-wrap items-center gap-3 text-xs">
+                  <button
+                    type="button"
+                    onClick={(e) => handleToggleInlineAudio(e, playingCall)}
+                    disabled={audioLoadingId === playingCall.id}
+                    aria-label={isPlaying ? 'Pause call audio' : 'Play call audio'}
+                    className="size-8 rounded-full bg-[#111215] text-white flex items-center justify-center cursor-pointer disabled:opacity-50 shrink-0"
+                  >
+                    {audioLoadingId === playingCall.id ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : isPlaying ? (
+                      <Pause size={14} />
+                    ) : (
+                      <Play size={14} className="ml-0.5" />
+                    )}
+                  </button>
+
+                  <div className="min-w-[140px] max-w-[220px] truncate">
+                    <div className="font-extrabold text-[#111215] flex items-center gap-1.5 truncate">
+                      <Volume2 size={13} className="text-emerald-700 shrink-0" />
+                      <span className="truncate">{playingCall.candidate_name}</span>
+                    </div>
+                    <div className="text-[11px] text-emerald-800 truncate">{playingCall.job_title}</div>
+                  </div>
+
+                  <div className="flex-1 min-w-[160px] flex items-center gap-2">
+                    <label htmlFor={miniScrubberId} className="sr-only">
+                      Call audio progress scrubber
+                    </label>
+                    <input
+                      id={miniScrubberId}
+                      type="range"
+                      min={0}
+                      max={Math.max(duration || 1, 1)}
+                      step={0.1}
+                      value={Math.min(currentTime, Math.max(duration || 1, 1))}
+                      onChange={handleInlineSeek}
+                      style={{ accentColor: '#059669' }}
+                      className="flex-1 h-1.5 cursor-pointer"
+                    />
+                    <span className="font-mono text-[11px] text-emerald-900 shrink-0">
+                      {formatCallDuration(currentTime)} / {formatCallDuration(duration)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    {[1, 1.25, 1.5, 2].map((rate) => (
+                      <button
+                        key={rate}
+                        type="button"
+                        onClick={() => handleInlineSpeed(rate)}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold cursor-pointer ${
+                          playbackRate === rate
+                            ? 'bg-[#111215] text-white'
+                            : 'bg-white text-[#383A33] border border-[#E4E7DC]'
+                        }`}
+                      >
+                        {rate}x
+                      </button>
+                    ))}
+                  </div>
+
+                  {audioError && (
+                    <span className="text-[11px] font-semibold text-rose-700">{audioError}</span>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleCloseInlinePlayer}
+                    aria-label="Close inline audio player"
+                    className="size-7 rounded-lg border border-emerald-300 bg-white text-[#575A51] hover:text-[#111215] flex items-center justify-center cursor-pointer"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-[#F8F9F5] border-b border-[#E4E7DC] text-[10px] font-bold uppercase text-[#73766C]">
+                    <tr className="bg-[#F8F9F5] border-b border-[#E4E7DC] text-[10px] font-bold uppercase text-[#575A51]">
                       <th className="px-4 py-3">Candidate</th>
                       <th className="px-4 py-3">Job</th>
                       <th className="px-4 py-3">Language</th>
@@ -230,22 +828,30 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                       <th className="px-4 py-3">Recording</th>
                       <th className="px-4 py-3">Decision</th>
                       <th className="px-4 py-3 text-right">Est. Cost</th>
-                      <th className="px-4 py-3 text-right">AI Report</th>
+                      <th className="px-4 py-3 text-right">AI Report & Share</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E4E7DC]">
-                    {usage.recentCalls.length === 0 ? (
+                    {filteredAndSortedCalls.length === 0 ? (
                       <tr>
-                        <td colSpan={10} className="px-4 py-8 text-center text-[#73766C]">
-                          No outbound AI screening calls recorded yet.
+                        <td colSpan={10} className="px-4 py-8 text-center text-[#575A51]">
+                          {usage.recentCalls.length === 0
+                            ? 'No outbound AI screening calls recorded yet.'
+                            : (
+                              <span className="inline-flex items-center gap-2">
+                                <Filter size={13} />
+                                <span>No calls match your current search or filter criteria.</span>
+                              </span>
+                            )}
                         </td>
                       </tr>
                     ) : (
-                      usage.recentCalls.map((call) => {
+                      filteredAndSortedCalls.map((call) => {
                         const sc = call.scorecard_json;
                         const evaluated = Boolean(
                           sc && sc.score_band !== 'Not Evaluated' && sc.scorer !== 'not_evaluated'
                         );
+                        const isCopied = copiedCallId === call.id;
                         return (
                           <tr
                             key={call.id}
@@ -254,10 +860,10 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                           >
                             <td className="px-4 py-3">
                               <div className="font-bold text-[#111215]">{call.candidate_name}</div>
-                              <div className="text-[11px] font-mono text-[#73766C]">{call.candidate_phone}</div>
+                              <div className="text-[11px] font-mono text-[#575A51]">{call.candidate_phone}</div>
                             </td>
                             <td className="px-4 py-3 font-medium">{call.job_title}</td>
-                            <td className="px-4 py-3">{call.detected_language || call.language}</td>
+                            <td className="px-4 py-3">{displayCallLanguage(call)}</td>
                             <td className="px-4 py-3 capitalize font-semibold">{call.call_status.replace(/_/g, ' ')}</td>
                             <td className="px-4 py-3">
                               {evaluated && sc ? (
@@ -274,29 +880,87 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                   <span>{sc.overall_score.toFixed(1)}/10</span>
                                 </span>
                               ) : (
-                                <span className="text-[11px] text-[#73766C]">—</span>
+                                <span className="text-[11px] text-[#575A51]">—</span>
                               )}
                             </td>
-                            <td className="px-4 py-3 font-mono">{call.call_duration || 0}s</td>
-                            <td className="px-4 py-3">
-                              <span className="inline-flex items-center gap-1 text-[11px]">
-                                <FileAudio size={12} className="text-emerald-600" />
-                                {call.recording_status}
-                              </span>
+                            <td className="px-4 py-3 font-mono">{formatCallDuration(call.call_duration)}</td>
+                            <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                              {call.recording_status === 'available' ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleToggleInlineAudio(e, call)}
+                                  disabled={audioLoadingId === call.id}
+                                  aria-label={
+                                    playingCall?.id === call.id && isPlaying
+                                      ? `Pause recording for ${call.candidate_name}`
+                                      : `Play recording for ${call.candidate_name}`
+                                  }
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold cursor-pointer transition-colors disabled:opacity-50 ${
+                                    playingCall?.id === call.id && isPlaying
+                                      ? 'bg-[#111215] text-[#D4F82C] border-[#111215]'
+                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                  }`}
+                                >
+                                  {audioLoadingId === call.id ? (
+                                    <Loader2 size={11} className="animate-spin" />
+                                  ) : playingCall?.id === call.id && isPlaying ? (
+                                    <Pause size={11} />
+                                  ) : (
+                                    <Play size={11} className="ml-0.5" />
+                                  )}
+                                  <span>
+                                    {audioLoadingId === call.id
+                                      ? 'Loading...'
+                                      : playingCall?.id === call.id && isPlaying
+                                        ? `Pause (${formatCallDuration(currentTime)})`
+                                        : 'Play Audio'}
+                                  </span>
+                                </button>
+                              ) : (
+                                <span className="text-[11px] text-[#575A51]">
+                                  {call.recording_status || 'pending'}
+                                </span>
+                              )}
                             </td>
-                            <td className="px-4 py-3">{call.recruiter_decision || 'Pending'}</td>
+                            <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                              <select
+                                aria-label={`Recruiter decision for ${call.candidate_name}`}
+                                value={call.recruiter_decision || ''}
+                                disabled={savingDecisionId === call.id}
+                                onChange={(e) => handleDecisionChange(call, e.target.value)}
+                                className="h-8 px-2 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] text-[11px] font-bold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer disabled:opacity-50"
+                              >
+                                <option value="">Pending</option>
+                                <option value="Shortlist">Shortlist</option>
+                                <option value="Schedule interview">Schedule interview</option>
+                                <option value="Needs review">Needs review</option>
+                                <option value="Not proceeding">Not proceeding</option>
+                              </select>
+                            </td>
                             <td className="px-4 py-3 text-right font-mono font-bold">
                               ₹{Number(call.estimated_cost_inr || 0).toFixed(2)}
                             </td>
                             <td className="px-4 py-3 text-right">
-                              <Link
-                                to={`/recruiter/ai-screening/${call.id}`}
-                                onClick={(e) => e.stopPropagation()}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-bold"
-                              >
-                                <span>Open Report</span>
-                                <ExternalLink size={11} />
-                              </Link>
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleCopyCallShareLink(e, call)}
+                                  title="Copy public read-only report link"
+                                  aria-label={`Copy shareable report link for ${call.candidate_name}`}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#E4E7DC] bg-white hover:bg-[#F0F2EB] text-[#111215] text-[11px] font-bold cursor-pointer"
+                                >
+                                  {isCopied ? <Check size={11} className="text-emerald-700" /> : <Share2 size={11} />}
+                                  <span>{isCopied ? 'Copied' : 'Share'}</span>
+                                </button>
+                                <Link
+                                  to={`/recruiter/ai-screening/${call.id}`}
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-bold"
+                                >
+                                  <span>Open Report</span>
+                                  <ExternalLink size={11} />
+                                </Link>
+                              </div>
                             </td>
                           </tr>
                         );

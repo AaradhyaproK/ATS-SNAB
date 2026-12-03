@@ -19,7 +19,6 @@ import {
   Save,
   Search,
   Sparkles,
-  Trash2,
   User,
   Volume2,
 } from 'lucide-react';
@@ -28,7 +27,6 @@ import {
   AiScreeningRecruiterDecision,
 } from '../../types';
 import {
-  deleteAiScreeningRecording,
   fetchAiScreeningRecordingBlobUrl,
   getAiScreening,
   getAiScreeningRecordingSignedUrl,
@@ -94,8 +92,6 @@ export const AiScreeningTab: React.FC<AiScreeningTabProps> = ({
   initialScreenings,
 }) => {
   const messageBox = useMessageBox();
-  const deleteDialogTitleId = useId();
-  const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const [screenings, setScreenings] = useState<AiScreeningRecord[]>(initialScreenings || []);
   const [selectedId, setSelectedId] = useState<string>(
@@ -115,7 +111,6 @@ export const AiScreeningTab: React.FC<AiScreeningTabProps> = ({
   const [duration, setDuration] = useState<number>(0);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [downloadingWav, setDownloadingWav] = useState<boolean>(false);
-  const [deletingRecording, setDeletingRecording] = useState<boolean>(false);
 
   // Transcript filtering
   const [transcriptSearch, setTranscriptSearch] = useState<string>('');
@@ -320,28 +315,6 @@ export const AiScreeningTab: React.FC<AiScreeningTabProps> = ({
       }
     } finally {
       setDownloadingWav(false);
-    }
-  };
-
-  const handleDeleteRecording = async () => {
-    if (!activeScreening) return;
-    setDeletingRecording(true);
-    try {
-      await deleteAiScreeningRecording(activeScreening.id);
-      deleteDialogRef.current?.close();
-      setAudioSrc('');
-      setScreenings((prev) =>
-        prev.map((s) =>
-          s.id === activeScreening.id
-            ? { ...s, has_recording: false, recording_status: 'deleted' }
-            : s
-        )
-      );
-      messageBox.showSuccess('Recording deleted from private storage.');
-    } catch (err: any) {
-      messageBox.showError(err?.message || 'Failed to delete recording.');
-    } finally {
-      setDeletingRecording(false);
     }
   };
 
@@ -589,15 +562,6 @@ export const AiScreeningTab: React.FC<AiScreeningTabProps> = ({
               >
                 {downloadingWav ? <Loader2 size={12} className="animate-spin" /> : <Download size={12} />}
                 <span>Download WAV</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => deleteDialogRef.current?.showModal()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold cursor-pointer"
-                title="Delete recording per retention policy"
-              >
-                <Trash2 size={12} />
-                <span>Delete</span>
               </button>
             </div>
           )}
@@ -1030,40 +994,6 @@ export const AiScreeningTab: React.FC<AiScreeningTabProps> = ({
           </div>
         </div>
       </section>
-
-      {/* Native <dialog> Confirmation for Recording Deletion */}
-      <dialog
-        ref={deleteDialogRef}
-        aria-labelledby={deleteDialogTitleId}
-        className="m-auto w-full max-w-md rounded-2xl border border-gray-200 dark:border-white/15 bg-white dark:bg-[#0c0c0e] text-slate-900 dark:text-white p-5 shadow-2xl space-y-4"
-      >
-        <h1 id={deleteDialogTitleId} className="text-sm font-black">
-          Delete Call Recording?
-        </h1>
-        <p className="text-xs text-gray-600 dark:text-gray-400">
-          This permanently deletes the original WAV recording from private storage for screening{' '}
-          <span className="font-mono font-bold">{activeScreening.id}</span>. The transcript and extracted answers will remain unless purged separately.
-        </p>
-        <div className="flex items-center justify-end gap-2">
-          <button
-            type="button"
-            autoFocus
-            onClick={() => deleteDialogRef.current?.close()}
-            className="px-3.5 py-2 rounded-lg border border-gray-300 dark:border-white/15 text-xs font-semibold cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={deletingRecording}
-            onClick={handleDeleteRecording}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-          >
-            {deletingRecording ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
-            <span>Delete WAV</span>
-          </button>
-        </div>
-      </dialog>
     </div>
   );
 };

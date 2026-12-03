@@ -473,6 +473,9 @@ export interface AiScreeningRecord {
   recruiter_id: string;
   recruiter_name?: string;
   team_id: string;
+  share_token?: string | null;
+  share_enabled?: boolean;
+  is_public_shared?: boolean;
   sarvam_attempt_id: string;
   sarvam_interaction_id: string | null;
   sarvam_agent_id: string;

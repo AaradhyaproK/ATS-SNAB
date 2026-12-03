@@ -108,7 +108,16 @@ function parseRoute(req) {
   if (pathname === '/api/ai-screening/usage') return { route: 'usage', id: '' };
   if (pathname === '/api/ai-screening/consent') return { route: 'consent', id: '' };
 
-  let m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/transcript$/);
+  let m = pathname.match(/^\/api\/ai-screening\/public\/([^/]+)\/recording$/);
+  if (m) return { route: 'public-recording', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/public\/([^/]+)$/);
+  if (m) return { route: 'public-detail', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/share$/);
+  if (m) return { route: 'share', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/transcript$/);
   if (m) return { route: 'transcript', id: decodeURIComponent(m[1]) };
 
   m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/recording$/);
@@ -168,6 +177,80 @@ function serializeScreeningForClient(docData) {
       : null,
     final_agent_variables_keys: final_agent_variables ? Object.keys(final_agent_variables) : [],
   };
+}
+
+function createShareToken() {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+export function serializePublicSharedScreening(docData) {
+  const safe = serializeScreeningForClient(docData);
+  if (!safe) return null;
+  const {
+    recruiter_id,
+    recruiter_name,
+    team_id,
+    sarvam_attempt_id,
+    sarvam_agent_id,
+    sarvam_app_version,
+    recruiter_decision,
+    recruiter_notes,
+    reviewed_by,
+    reviewed_by_name,
+    reviewed_at,
+    estimated_cost_inr,
+    estimated_cost_breakdown,
+    consent_record_id,
+    final_agent_variables_keys,
+    ...publicSafe
+  } = safe;
+
+  return {
+    ...publicSafe,
+    recruiter_decision: null,
+    recruiter_notes: '',
+    is_public_shared: true,
+  };
+}
+
+async function ensureShareTokenForScreening(db, docSnap, recordData) {
+  if (!recordData) return recordData;
+  if (recordData.share_token && recordData.share_enabled !== false) {
+    return recordData;
+  }
+  const shareToken = recordData.share_token || createShareToken();
+  await docSnap.ref.set(
+    {
+      share_token: shareToken,
+      share_enabled: true,
+      updated_at: getServerTimestamp(),
+    },
+    { merge: true }
+  );
+  return {
+    ...recordData,
+    share_token: shareToken,
+    share_enabled: true,
+  };
+}
+
+export async function locatePublicScreeningByToken(db, token) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken || cleanToken.length < 12) {
+    return null;
+  }
+  const snap = await db
+    .collection('ai_screenings')
+    .where('share_token', '==', cleanToken)
+    .limit(1)
+    .get();
+  if (snap.empty) return null;
+  const docSnap = snap.docs[0];
+  const data = docSnap.data();
+  if (!data || data.share_enabled === false) {
+    return null;
+  }
+  return { docSnap, data: { id: docSnap.id, ...data } };
 }
 
 function canRecruiterAccessCandidateAndJob(actor, candidate, job) {
@@ -419,6 +502,8 @@ async function handleStart(req, res) {
       recruiter_id: actor.uid,
       recruiter_name: actor.name,
       team_id: actor.teamId,
+      share_token: createShareToken(),
+      share_enabled: true,
       sarvam_attempt_id: sarvamCall.attemptId,
       sarvam_interaction_id: null,
       sarvam_agent_id: sarvamCall.appId,
@@ -821,10 +906,109 @@ async function handleGetDetail(req, res, screeningId, forceSync = false) {
   }
 
   const synced = await syncScreeningWithSarvamIfNeeded(db, docSnap, forceSync);
+  const withShare = await ensureShareTokenForScreening(db, docSnap, synced);
   return res.status(200).json({
     success: true,
-    screening: serializeScreeningForClient(synced),
+    screening: serializeScreeningForClient(withShare),
   });
+}
+
+async function handleCreateOrGetShareToken(req, res, screeningId) {
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+
+  const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
+  if (!docSnap.exists) {
+    throw new HttpError(404, 'AI screening record not found.', 'NOT_FOUND');
+  }
+  const data = docSnap.data();
+  if (!canAccessRecord(actor, data)) {
+    throw new HttpError(403, 'Forbidden. You cannot share another recruiter team\'s screening.', 'FORBIDDEN');
+  }
+
+  const withShare = await ensureShareTokenForScreening(db, docSnap, { id: docSnap.id, ...data });
+  return res.status(200).json({
+    success: true,
+    share_token: withShare.share_token,
+    share_enabled: withShare.share_enabled !== false,
+  });
+}
+
+async function handlePublicGetDetail(req, res, shareToken) {
+  if (req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed. Shared reports are read-only.');
+  }
+  const db = getAdminDb();
+  const matched = await locatePublicScreeningByToken(db, shareToken);
+  if (!matched) {
+    throw new HttpError(404, 'Shared AI screening report not found or sharing is disabled.', 'NOT_FOUND');
+  }
+
+  const synced = await syncScreeningWithSarvamIfNeeded(db, matched.docSnap, false);
+  return res.status(200).json({
+    success: true,
+    screening: serializePublicSharedScreening(synced),
+  });
+}
+
+async function handlePublicRecording(req, res, shareToken) {
+  if (req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed. Shared recordings cannot be modified or deleted.');
+  }
+  const db = getAdminDb();
+  const matched = await locatePublicScreeningByToken(db, shareToken);
+  if (!matched) {
+    throw new HttpError(404, 'Shared AI screening report not found.', 'NOT_FOUND');
+  }
+
+  const data = matched.data;
+  if (!data.recording_storage_key || data.recording_status !== 'available') {
+    return res.status(404).json({
+      success: false,
+      recording_status: data.recording_status || 'not_applicable',
+      error: 'No recording is available for this call.',
+    });
+  }
+
+  const mode = String(req.query?.mode || '').toLowerCase();
+  const isDownload = req.query?.download === '1' || req.query?.download === 'true';
+
+  if (mode === 'signed-url') {
+    const fileName = isDownload
+      ? `${String(data.candidate_name || 'candidate').replace(/[^a-zA-Z0-9_-]/g, '_')}_screening.wav`
+      : '';
+    const signed = await getShortLivedRecordingUrl(data.recording_storage_key, {
+      downloadFileName: fileName,
+      expiresInSeconds: 300,
+    });
+    return res.status(200).json({
+      success: true,
+      signedUrl: signed.signedUrl,
+      expiresInSeconds: signed.expiresInSeconds,
+      contentType: 'audio/wav',
+      channels: data.recording_channels || 2,
+      durationSeconds: data.recording_duration_seconds || data.call_duration || null,
+    });
+  }
+
+  const rangeHeader = req.headers?.range || req.headers?.Range || '';
+  const streamResult = await streamPrivateRecordingFromS3(data.recording_storage_key, rangeHeader);
+
+  res.setHeader('Content-Type', streamResult.contentType || 'audio/wav');
+  res.setHeader('Accept-Ranges', streamResult.acceptRanges || 'bytes');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (isDownload) {
+    const safeName = `${String(data.candidate_name || 'candidate').replace(/[^a-zA-Z0-9_-]/g, '_')}_screening.wav`;
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  }
+  if (streamResult.contentRange) {
+    res.setHeader('Content-Range', streamResult.contentRange);
+  }
+  res.setHeader('Content-Length', streamResult.buffer.length);
+  return res.status(streamResult.isPartial ? 206 : 200).send(streamResult.buffer);
 }
 
 async function handleGetTranscript(req, res, screeningId) {
@@ -1178,7 +1362,7 @@ async function handleUsage(req, res) {
     db
       .collection('ai_screenings')
       .where('team_id', '==', actor.teamId)
-      .limit(50)
+      .limit(100)
       .get(),
   ]);
 
@@ -1192,7 +1376,7 @@ async function handleUsage(req, res) {
   const recentCalls = recentSnap.docs
     .map((d) => serializeScreeningForClient({ id: d.id, ...d.data() }))
     .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))
-    .slice(0, 25);
+    .slice(0, 100);
 
   const monthlyConnected = Number(monthly.calls_connected || 0);
   const monthlyTotalCost = Number(monthly.estimated_cost_inr || 0);
@@ -1254,6 +1438,12 @@ export default async function handler(req, res) {
         return await handleUsage(req, res);
       case 'consent':
         return await handleConsentUpdate(req, res);
+      case 'public-recording':
+        return await handlePublicRecording(req, res, id);
+      case 'public-detail':
+        return await handlePublicGetDetail(req, res, id);
+      case 'share':
+        return await handleCreateOrGetShareToken(req, res, id);
       case 'detail':
         if (req.method !== 'GET') throw new HttpError(405, 'Method Not Allowed.');
         return await handleGetDetail(req, res, id, req.query?.sync === '1');

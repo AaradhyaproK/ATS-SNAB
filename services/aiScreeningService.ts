@@ -254,3 +254,56 @@ export async function recordDocumentedAiConsent(params: {
 export async function getAiScreeningUsage() {
   return apiRequest<AiScreeningUsageResponse>('/api/ai-screening/usage');
 }
+
+export async function createOrGetAiScreeningShareToken(screeningId: string) {
+  return apiRequest<{ success: boolean; share_token: string; share_enabled: boolean }>(
+    `/api/ai-screening/${encodeURIComponent(screeningId)}/share`,
+    { method: 'POST' }
+  );
+}
+
+async function publicApiRequest<T>(path: string): Promise<T> {
+  const base = getApiBase();
+  const res = await fetch(`${base}${path}`);
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err: any = new Error(data?.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.code = data?.code;
+    throw err;
+  }
+  return data as T;
+}
+
+export async function getPublicAiScreeningReport(shareToken: string) {
+  return publicApiRequest<{ success: boolean; screening: AiScreeningRecord }>(
+    `/api/ai-screening/public/${encodeURIComponent(shareToken)}`
+  );
+}
+
+export async function getPublicAiScreeningRecordingSignedUrl(shareToken: string, download = false) {
+  const qs = new URLSearchParams({ mode: 'signed-url' });
+  if (download) qs.set('download', '1');
+  return publicApiRequest<{
+    success: boolean;
+    signedUrl: string;
+    expiresInSeconds: number;
+    contentType: string;
+    channels: number;
+    durationSeconds: number | null;
+  }>(`/api/ai-screening/public/${encodeURIComponent(shareToken)}/recording?${qs.toString()}`);
+}
+
+export async function fetchPublicAiScreeningRecordingBlobUrl(shareToken: string, download = false) {
+  const base = getApiBase();
+  const qs = download ? '?download=1' : '';
+  const res = await fetch(
+    `${base}/api/ai-screening/public/${encodeURIComponent(shareToken)}/recording${qs}`
+  );
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => null);
+    throw new Error(errJson?.error || `Failed to load recording (${res.status})`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}

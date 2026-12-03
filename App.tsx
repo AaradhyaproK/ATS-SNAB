@@ -388,6 +388,7 @@ const App: React.FC = () => {
             <Route path="voice/:jobId" element={<LiveVoiceInterview />} />
             <Route path="voice-report/:responseId" element={<VoiceInterviewReport />} />
             <Route path="interview-report/:responseId" element={<VoiceInterviewReport />} />
+            <Route path="ai-screening-report/:shareToken" element={<AiScreeningReportPage sharedMode />} />
             <Route path="recruiter/ai-screening/:screeningId" element={<ProtectedRoute role="recruiter"><AiScreeningReportPage /></ProtectedRoute>} />
             <Route path="voice-report" element={<Navigate to="/candidate" replace />} />
             

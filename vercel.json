@@ -25,6 +25,18 @@
       "destination": "/api/ai-screening?route=consent"
     },
     {
+      "source": "/api/ai-screening/public/:token/recording",
+      "destination": "/api/ai-screening?route=public-recording&id=:token"
+    },
+    {
+      "source": "/api/ai-screening/public/:token",
+      "destination": "/api/ai-screening?route=public-detail&id=:token"
+    },
+    {
+      "source": "/api/ai-screening/:id/share",
+      "destination": "/api/ai-screening?route=share&id=:id"
+    },
+    {
       "source": "/api/ai-screening/:id/transcript",
       "destination": "/api/ai-screening?route=transcript&id=:id"
     },

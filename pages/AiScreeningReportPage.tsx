@@ -6,7 +6,6 @@ import {
   Award,
   Briefcase,
   Building2,
-  Calendar,
   Check,
   CheckCircle2,
   Clock,
@@ -33,24 +32,22 @@ import {
   ShieldCheck,
   Sparkles,
   Target,
-  ThumbsDown,
-  ThumbsUp,
-  Trash2,
   User,
   Volume2,
   XCircle,
 } from 'lucide-react';
 import {
-  deleteAiScreeningRecording,
+  createOrGetAiScreeningShareToken,
   fetchAiScreeningRecordingBlobUrl,
+  fetchPublicAiScreeningRecordingBlobUrl,
   getAiScreening,
   getAiScreeningRecordingSignedUrl,
-  submitAiScreeningReview,
+  getPublicAiScreeningRecordingSignedUrl,
+  getPublicAiScreeningReport,
   syncAiScreening,
 } from '../services/aiScreeningService';
 import type {
   AiScreeningRecord,
-  AiScreeningRecruiterDecision,
   AiScreeningScorecard,
   AiScreeningScoreDimension,
 } from '../types';
@@ -58,38 +55,6 @@ import DayNightToggle from '../components/DayNightToggle';
 import HireXLogo from '../components/HireXLogo';
 import { useTheme } from '../context/ThemeContext';
 import { useMessageBox } from '../components/MessageBox';
-
-const DECISION_OPTIONS: Array<{
-  value: AiScreeningRecruiterDecision;
-  label: string;
-  hint: string;
-  icon: React.ReactNode;
-}> = [
-  {
-    value: 'Shortlist',
-    label: 'Shortlist',
-    hint: 'Strong fit — advance in pipeline',
-    icon: <ThumbsUp size={15} />,
-  },
-  {
-    value: 'Schedule interview',
-    label: 'Schedule Interview',
-    hint: 'Book technical / hiring round',
-    icon: <Calendar size={15} />,
-  },
-  {
-    value: 'Needs review',
-    label: 'Needs Review',
-    hint: 'Hold for clarification or follow-up',
-    icon: <HelpCircle size={15} />,
-  },
-  {
-    value: 'Not proceeding',
-    label: 'Not Proceeding',
-    hint: 'Does not meet key criteria',
-    icon: <ThumbsDown size={15} />,
-  },
-];
 
 function formatDuration(seconds?: number | null): string {
   const safe = Math.max(0, Math.round(Number(seconds) || 0));
@@ -387,17 +352,19 @@ const DimensionScoreCard: React.FC<{ dimension: AiScreeningScoreDimension }> = (
   );
 };
 
-const AiScreeningReportPage: React.FC = () => {
-  const { screeningId = '' } = useParams<{ screeningId: string }>();
+interface AiScreeningReportPageProps {
+  sharedMode?: boolean;
+}
+
+const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMode = false }) => {
+  const { screeningId = '', shareToken = '' } = useParams<{ screeningId?: string; shareToken?: string }>();
+  const isSharedView = Boolean(sharedMode || shareToken);
   const navigate = useNavigate();
   const { isDark } = useTheme();
   const messageBox = useMessageBox();
 
   const searchInputId = useId();
   const scrubberId = useId();
-  const notesInputId = useId();
-  const deleteDialogTitleId = useId();
-  const deleteDialogRef = useRef<HTMLDialogElement | null>(null);
   const autoSyncAttemptedRef = useRef<boolean>(false);
 
   const [screening, setScreening] = useState<AiScreeningRecord | null>(null);
@@ -417,18 +384,31 @@ const AiScreeningReportPage: React.FC = () => {
   const [duration, setDuration] = useState<number>(0);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [downloadingWav, setDownloadingWav] = useState<boolean>(false);
-  const [deletingRecording, setDeletingRecording] = useState<boolean>(false);
 
   // Transcript filters
   const [transcriptSearch, setTranscriptSearch] = useState<string>('');
   const [speakerFilter, setSpeakerFilter] = useState<'all' | 'candidate' | 'ai'>('all');
 
-  // Recruiter review form
-  const [decisionDraft, setDecisionDraft] = useState<AiScreeningRecruiterDecision | null>(null);
-  const [notesDraft, setNotesDraft] = useState<string>('');
-  const [savingReview, setSavingReview] = useState<boolean>(false);
-
   const loadScreening = useCallback(async () => {
+    if (isSharedView) {
+      if (!shareToken) {
+        setError('Missing shared AI screening report token.');
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await getPublicAiScreeningReport(shareToken);
+        setScreening(res.screening);
+      } catch (err: any) {
+        setError(err?.message || 'Unable to load shared AI screening report.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
     if (!screeningId) {
       setError('Missing AI screening report ID.');
       setLoading(false);
@@ -457,14 +437,12 @@ const AiScreeningReportPage: React.FC = () => {
       }
 
       setScreening(loaded);
-      setDecisionDraft(loaded.recruiter_decision || null);
-      setNotesDraft(loaded.recruiter_notes || '');
     } catch (err: any) {
       setError(err?.message || 'Unable to load AI screening report.');
     } finally {
       setLoading(false);
     }
-  }, [screeningId]);
+  }, [isSharedView, screeningId, shareToken]);
 
   useEffect(() => {
     autoSyncAttemptedRef.current = false;
@@ -482,9 +460,9 @@ const AiScreeningReportPage: React.FC = () => {
     };
   }, [screening?.candidate_name]);
 
-  // Poll while call or recording is still processing
+  // Poll while call or recording is still processing (recruiter view only)
   useEffect(() => {
-    if (!screening) return;
+    if (isSharedView || !screening) return;
     const isPending =
       ['initiated', 'ringing', 'in_progress'].includes(screening.call_status) ||
       screening.recording_status === 'processing';
@@ -519,22 +497,27 @@ const AiScreeningReportPage: React.FC = () => {
 
     const loadAudio = async () => {
       setAudioLoading(true);
+      const tokenOrId = isSharedView ? shareToken : screening.id;
       try {
         let resolvedSigned = false;
         try {
-          const signed = await getAiScreeningRecordingSignedUrl(screening.id, false);
+          const signed = isSharedView
+            ? await getPublicAiScreeningRecordingSignedUrl(tokenOrId, false)
+            : await getAiScreeningRecordingSignedUrl(tokenOrId, false);
           if (!cancelled && signed?.signedUrl) {
             setAudioSrc(signed.signedUrl);
             setAudioBlobOwned(false);
             resolvedSigned = true;
           }
         } catch {
-          // Fall through to authenticated proxy stream
+          // Fall through to proxy stream
         }
 
         if (!resolvedSigned && !cancelled) {
           try {
-            const blobUrl = await fetchAiScreeningRecordingBlobUrl(screening.id, false);
+            const blobUrl = isSharedView
+              ? await fetchPublicAiScreeningRecordingBlobUrl(tokenOrId, false)
+              : await fetchAiScreeningRecordingBlobUrl(tokenOrId, false);
             if (!cancelled) {
               ownedBlobUrl = blobUrl;
               setAudioSrc(blobUrl);
@@ -556,13 +539,15 @@ const AiScreeningReportPage: React.FC = () => {
       cancelled = true;
       if (ownedBlobUrl) URL.revokeObjectURL(ownedBlobUrl);
     };
-  }, [screening?.id, screening?.has_recording, screening?.recording_status]);
+  }, [isSharedView, shareToken, screening?.id, screening?.has_recording, screening?.recording_status]);
 
   const handleAudioElementError = async () => {
     if (!screening || audioBlobOwned || audioLoading) return;
     setAudioLoading(true);
     try {
-      const blobUrl = await fetchAiScreeningRecordingBlobUrl(screening.id, false);
+      const blobUrl = isSharedView
+        ? await fetchPublicAiScreeningRecordingBlobUrl(shareToken || screening.id, false)
+        : await fetchAiScreeningRecordingBlobUrl(screening.id, false);
       setAudioSrc(blobUrl);
       setAudioBlobOwned(true);
       setAudioError('');
@@ -625,10 +610,22 @@ const AiScreeningReportPage: React.FC = () => {
 
   const handleCopyShareLink = async () => {
     try {
-      await navigator.clipboard.writeText(window.location.href);
+      let targetUrl = window.location.href;
+      if (!isSharedView && screening) {
+        let token = screening.share_token;
+        if (!token) {
+          const res = await createOrGetAiScreeningShareToken(screening.id);
+          token = res.share_token;
+          setScreening((prev) => (prev ? { ...prev, share_token: token, share_enabled: true } : prev));
+        }
+        if (token) {
+          targetUrl = `${window.location.origin}/ai-screening-report/${token}`;
+        }
+      }
+      await navigator.clipboard.writeText(targetUrl);
       setCopiedLink(true);
-      messageBox.showSuccess('Report link copied to clipboard.');
-      window.setTimeout(() => setCopiedLink(false), 2000);
+      messageBox.showSuccess('Public read-only report link copied! Anyone with the link can view it.');
+      window.setTimeout(() => setCopiedLink(false), 2500);
     } catch {
       messageBox.showError('Could not copy report link.');
     }
@@ -637,20 +634,25 @@ const AiScreeningReportPage: React.FC = () => {
   const handleDownloadWav = async () => {
     if (!screening) return;
     setDownloadingWav(true);
+    const tokenOrId = isSharedView ? shareToken : screening.id;
     try {
-      const signed = await getAiScreeningRecordingSignedUrl(screening.id, true);
+      const signed = isSharedView
+        ? await getPublicAiScreeningRecordingSignedUrl(tokenOrId, true)
+        : await getAiScreeningRecordingSignedUrl(tokenOrId, true);
       const a = document.createElement('a');
       a.href = signed.signedUrl;
-      a.download = `${screening.candidate_name.replace(/\s+/g, '_')}_${screening.id}.wav`;
+      a.download = `${screening.candidate_name.replace(/\s+/g, '_')}_screening.wav`;
       document.body.appendChild(a);
       a.click();
       a.remove();
     } catch {
       try {
-        const blobUrl = await fetchAiScreeningRecordingBlobUrl(screening.id, true);
+        const blobUrl = isSharedView
+          ? await fetchPublicAiScreeningRecordingBlobUrl(tokenOrId, true)
+          : await fetchAiScreeningRecordingBlobUrl(tokenOrId, true);
         const a = document.createElement('a');
         a.href = blobUrl;
-        a.download = `${screening.candidate_name.replace(/\s+/g, '_')}_${screening.id}.wav`;
+        a.download = `${screening.candidate_name.replace(/\s+/g, '_')}_screening.wav`;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -660,24 +662,6 @@ const AiScreeningReportPage: React.FC = () => {
       }
     } finally {
       setDownloadingWav(false);
-    }
-  };
-
-  const handleDeleteRecording = async () => {
-    if (!screening) return;
-    setDeletingRecording(true);
-    try {
-      await deleteAiScreeningRecording(screening.id);
-      deleteDialogRef.current?.close();
-      setAudioSrc('');
-      setScreening((prev) =>
-        prev ? { ...prev, has_recording: false, recording_status: 'deleted' } : prev
-      );
-      messageBox.showSuccess('Recording deleted from private storage.');
-    } catch (err: any) {
-      messageBox.showError(err?.message || 'Failed to delete recording.');
-    } finally {
-      setDeletingRecording(false);
     }
   };
 
@@ -709,24 +693,6 @@ const AiScreeningReportPage: React.FC = () => {
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 5_000);
-  };
-
-  const handleSaveDecision = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!screening) return;
-    setSavingReview(true);
-    try {
-      const res = await submitAiScreeningReview(screening.id, {
-        decision: decisionDraft,
-        notes: notesDraft,
-      });
-      setScreening(res.screening);
-      messageBox.showSuccess('Recruiter decision and review notes saved.');
-    } catch (err: any) {
-      messageBox.showError(err?.message || 'Failed to save recruiter decision.');
-    } finally {
-      setSavingReview(false);
-    }
   };
 
   const transcriptTurns = useMemo(() => screening?.transcript_json || [], [screening?.transcript_json]);
@@ -803,16 +769,18 @@ const AiScreeningReportPage: React.FC = () => {
           <p className="text-sm text-[#575A51] dark:text-gray-300">
             {error || 'We could not find this AI Voice Screening record.'}
           </p>
-          <div className="flex items-center justify-center gap-3 pt-2">
-            <button
-              type="button"
-              onClick={() => navigate('/recruiter/ai-screening')}
-              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#111215] dark:bg-white text-white dark:text-[#111215] font-bold text-sm cursor-pointer"
-            >
-              <ArrowLeft size={15} />
-              <span>AI Screening Dashboard</span>
-            </button>
-          </div>
+          {!isSharedView && (
+            <div className="flex items-center justify-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => navigate('/recruiter/ai-screening')}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#111215] dark:bg-white text-white dark:text-[#111215] font-bold text-sm cursor-pointer"
+              >
+                <ArrowLeft size={15} />
+                <span>AI Screening Dashboard</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
@@ -858,34 +826,44 @@ const AiScreeningReportPage: React.FC = () => {
       <header className="sticky top-0 z-30 bg-[#F8F9F5]/92 dark:bg-[#0a0a0c]/92 backdrop-blur-xl border-b border-[#E4E7DC] dark:border-white/10 px-4 sm:px-8 lg:px-12 py-3 print:hidden">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-            <Link
-              to="/recruiter/ai-screening"
-              aria-label="Back to AI Voice Screening dashboard"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-[#383A33] dark:text-gray-200 bg-white dark:bg-white/5 hover:bg-[#F0F2EB] dark:hover:bg-white/10 border border-[#E4E7DC] dark:border-white/10 transition-colors shrink-0"
-            >
-              <ArrowLeft size={15} />
-              <span className="hidden sm:inline">All Screenings</span>
-            </Link>
+            {!isSharedView && (
+              <Link
+                to="/recruiter/ai-screening"
+                aria-label="Back to AI Voice Screening dashboard"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold text-[#383A33] dark:text-gray-200 bg-white dark:bg-white/5 hover:bg-[#F0F2EB] dark:hover:bg-white/10 border border-[#E4E7DC] dark:border-white/10 transition-colors shrink-0"
+              >
+                <ArrowLeft size={15} />
+                <span className="hidden sm:inline">All Screenings</span>
+              </Link>
+            )}
 
-            <HireXLogo size="md" variant="full" withLink to="/recruiter/ai-screening" isDark={isDark} />
+            <HireXLogo
+              size="md"
+              variant="full"
+              withLink
+              to={isSharedView ? '/' : '/recruiter/ai-screening'}
+              isDark={isDark}
+            />
 
             <span className="hidden md:inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-mono font-black uppercase tracking-wider text-[#111215] bg-[#D4F82C] border border-[#b6d91a]">
-              <Sparkles size={11} /> AI Voice Screening Report
+              <Sparkles size={11} /> {isSharedView ? 'Shared AI Screening Report' : 'AI Voice Screening Report'}
             </span>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <DayNightToggle />
 
-            <button
-              type="button"
-              onClick={handleManualSync}
-              disabled={syncing}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 text-xs font-bold disabled:opacity-50 cursor-pointer transition-colors"
-            >
-              <RefreshCw size={13} className={syncing ? 'animate-spin' : ''} />
-              <span className="hidden sm:inline">{syncing ? 'Syncing...' : 'Sync Report'}</span>
-            </button>
+            {!isSharedView && (
+              <button
+                type="button"
+                onClick={handleManualSync}
+                disabled={syncing}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 text-xs font-bold disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                <RefreshCw size={13} className={syncing ? 'animate-spin' : ''} />
+                <span className="hidden sm:inline">{syncing ? 'Syncing...' : 'Sync Report'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -902,7 +880,7 @@ const AiScreeningReportPage: React.FC = () => {
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#111215] dark:bg-white text-[#D4F82C] dark:text-[#111215] font-extrabold text-xs hover:opacity-90 cursor-pointer transition-opacity"
             >
               {copiedLink ? <Check size={13} /> : <Copy size={13} />}
-              <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
+              <span>{copiedLink ? 'Share Link Copied' : isSharedView ? 'Copy Link' : 'Copy Share Link'}</span>
             </button>
           </div>
         </div>
@@ -944,7 +922,7 @@ const AiScreeningReportPage: React.FC = () => {
               <span className="font-mono font-semibold px-2.5 py-0.5 rounded-lg bg-[#F8F9F5] dark:bg-white/5 border border-[#E4E7DC] dark:border-white/10 text-[#383A33] dark:text-gray-200">
                 {screening.id}
               </span>
-              {screening.sarvam_interaction_id && (
+              {!isSharedView && screening.sarvam_interaction_id && (
                 <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-lg bg-[#F8F9F5] dark:bg-white/5 border border-[#E4E7DC] dark:border-white/10 text-[#575A51] dark:text-gray-300">
                   Sarvam Call: {screening.sarvam_interaction_id}
                 </span>
@@ -961,15 +939,13 @@ const AiScreeningReportPage: React.FC = () => {
 
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-[#E4E7DC] dark:border-white/15 bg-[#F8F9F5] dark:bg-white/5 text-[#383A33] dark:text-gray-200">
                 <Languages size={13} />
-                <span>{screening.detected_language || screening.language}</span>
-              </span>
-
-              {screening.recruiter_decision && (
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black border border-[#111215] dark:border-[#D4F82C] bg-[#D4F82C] text-[#111215]">
-                  <ShieldCheck size={13} />
-                  <span>Decision: {screening.recruiter_decision}</span>
+                <span>
+                  {screening.detected_language &&
+                  screening.detected_language.toLowerCase() !== 'unknown'
+                    ? screening.detected_language
+                    : screening.language}
                 </span>
-              )}
+              </span>
             </div>
           </div>
 
@@ -1068,15 +1044,19 @@ const AiScreeningReportPage: React.FC = () => {
 
                 <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
-                    Call Cost (Est.)
+                    Call Language
                   </div>
-                  <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5">
-                    ₹{(Number(screening.estimated_cost_inr) || 0).toFixed(2)}
+                  <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
+                    <Languages size={15} className="text-emerald-700 dark:text-emerald-400" />
+                    <span>
+                      {screening.detected_language &&
+                      screening.detected_language.toLowerCase() !== 'unknown'
+                        ? screening.detected_language
+                        : screening.language}
+                    </span>
                   </div>
                   <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5 truncate">
-                    {screening.estimated_cost_breakdown
-                      ? `${screening.estimated_cost_breakdown.billableMinutes} min billed`
-                      : 'Sarvam + telephony'}
+                    Verified AI Voice Screen
                   </div>
                 </div>
               </div>
@@ -1490,15 +1470,6 @@ const AiScreeningReportPage: React.FC = () => {
                     <Download size={13} />
                     <span>{downloadingWav ? 'Downloading...' : 'Download WAV'}</span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={() => deleteDialogRef.current?.showModal()}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-rose-300 dark:border-rose-500/35 bg-rose-50 dark:bg-rose-500/10 text-rose-800 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-500/20 text-xs font-bold cursor-pointer"
-                  >
-                    <Trash2 size={13} />
-                    <span>Delete Recording</span>
-                  </button>
                 </div>
               </div>
             </div>
@@ -1611,13 +1582,11 @@ const AiScreeningReportPage: React.FC = () => {
           )}
         </section>
 
-        {/* 6. SEARCHABLE CHRONOLOGICAL TRANSCRIPT + RECRUITER DECISION CONSOLE */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Chronological Transcript */}
-          <section
-            aria-labelledby="transcript-heading"
-            className="lg:col-span-8 rounded-3xl bg-white dark:bg-[#111114] border border-[#E4E7DC] dark:border-white/10 p-5 sm:p-7 space-y-4 shadow-[0_12px_30px_rgba(0,0,0,0.02)]"
-          >
+        {/* 6. SEARCHABLE CHRONOLOGICAL TRANSCRIPT */}
+        <section
+          aria-labelledby="transcript-heading"
+          className="rounded-3xl bg-white dark:bg-[#111114] border border-[#E4E7DC] dark:border-white/10 p-5 sm:p-7 space-y-4 shadow-[0_12px_30px_rgba(0,0,0,0.02)]"
+        >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2
                 id="transcript-heading"
@@ -1732,125 +1701,7 @@ const AiScreeningReportPage: React.FC = () => {
               </div>
             )}
           </section>
-
-          {/* Recruiter Decision & Notes Console */}
-          <section
-            aria-labelledby="decision-heading"
-            className="lg:col-span-4 rounded-3xl bg-white dark:bg-[#111114] border border-[#E4E7DC] dark:border-white/10 p-5 sm:p-7 space-y-5 shadow-[0_12px_30px_rgba(0,0,0,0.02)] h-fit lg:sticky lg:top-20"
-          >
-            <div>
-              <h2
-                id="decision-heading"
-                className="text-lg font-black text-[#111215] dark:text-white flex items-center gap-2"
-              >
-                <ShieldCheck size={19} className="text-emerald-700 dark:text-emerald-400" />
-                <span>Recruiter Decision</span>
-              </h2>
-              <p className="text-xs text-[#575A51] dark:text-gray-300 mt-1">
-                Final decision remains human-owned and is saved on this screening dossier.
-              </p>
-            </div>
-
-            <form onSubmit={handleSaveDecision} className="space-y-4">
-              <div className="space-y-2" role="group" aria-label="Recruiter hiring decision options">
-                {DECISION_OPTIONS.map((opt) => {
-                  const selected = decisionDraft === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => setDecisionDraft(opt.value)}
-                      className={`w-full text-left p-3 rounded-2xl border flex items-start gap-3 transition-all cursor-pointer ${
-                        selected
-                          ? 'bg-[#D4F82C] text-[#111215] border-[#111215] shadow-xs'
-                          : 'bg-[#F8F9F5] dark:bg-white/[0.03] text-[#111215] dark:text-white border-[#E4E7DC] dark:border-white/10 hover:border-[#111215] dark:hover:border-white/30'
-                      }`}
-                    >
-                      <span className="mt-0.5 shrink-0">{opt.icon}</span>
-                      <span className="min-w-0">
-                        <span className="block text-xs font-extrabold">{opt.label}</span>
-                        <span
-                          className={`block text-[11px] mt-0.5 ${
-                            selected ? 'text-[#111215]/80 font-semibold' : 'text-[#575A51] dark:text-gray-400'
-                          }`}
-                        >
-                          {opt.hint}
-                        </span>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor={notesInputId}
-                  className="block text-xs font-extrabold uppercase tracking-wider text-[#575A51] dark:text-gray-300"
-                >
-                  Recruiter Notes
-                </label>
-                <textarea
-                  id={notesInputId}
-                  rows={4}
-                  value={notesDraft}
-                  onChange={(e) => setNotesDraft(e.target.value)}
-                  placeholder="Add hiring panel context, notice period confirmation, compensation fit, or next steps..."
-                  className="w-full rounded-2xl border border-[#E4E7DC] dark:border-white/15 bg-[#F8F9F5] dark:bg-[#09090b] px-3.5 py-2.5 text-xs text-[#111215] dark:text-white outline-none focus:border-emerald-600 resize-y"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={savingReview}
-                className="w-full py-2.5 px-4 rounded-xl bg-[#111215] dark:bg-white text-[#D4F82C] dark:text-[#111215] font-extrabold text-xs hover:opacity-90 disabled:opacity-50 cursor-pointer transition-opacity print:hidden"
-              >
-                {savingReview ? 'Saving Decision...' : 'Save Recruiter Decision'}
-              </button>
-
-              {screening.reviewed_at && (
-                <p className="text-[11px] text-[#575A51] dark:text-gray-400 text-center">
-                  Last saved {formatDateTime(screening.reviewed_at)}
-                  {screening.reviewed_by_name ? ` by ${screening.reviewed_by_name}` : ''}
-                </p>
-              )}
-            </form>
-          </section>
-        </div>
       </main>
-
-      {/* Native Accessible Delete Confirmation Dialog */}
-      <dialog
-        ref={deleteDialogRef}
-        aria-labelledby={deleteDialogTitleId}
-        className="w-full max-w-md rounded-2xl border border-[#E4E7DC] dark:border-white/15 bg-white dark:bg-[#111114] text-[#111215] dark:text-white p-6 shadow-2xl"
-      >
-        <h1 id={deleteDialogTitleId} className="text-base font-black text-[#111215] dark:text-white">
-          Delete Call Recording?
-        </h1>
-        <p className="mt-2 text-xs leading-relaxed text-[#575A51] dark:text-gray-300">
-          This permanently deletes the dual-channel WAV audio recording from private S3 storage for{' '}
-          <strong>{screening.candidate_name}</strong>. The scorecard, Q&A breakdown, and transcript remain intact.
-        </p>
-        <div className="mt-5 flex items-center justify-end gap-2">
-          <button
-            type="button"
-            autoFocus
-            onClick={() => deleteDialogRef.current?.close()}
-            className="px-4 py-2 rounded-xl border border-[#E4E7DC] dark:border-white/15 text-xs font-bold text-[#111215] dark:text-white hover:bg-[#F8F9F5] dark:hover:bg-white/10 cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            onClick={handleDeleteRecording}
-            disabled={deletingRecording}
-            className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
-          >
-            {deletingRecording ? 'Deleting...' : 'Delete Permanently'}
-          </button>
-        </div>
-      </dialog>
     </div>
   );
 };

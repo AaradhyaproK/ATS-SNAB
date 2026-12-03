@@ -29,7 +29,12 @@ import {
 } from '../api/_lib/screeningSync.js';
 import { canAccessRecord } from '../api/_lib/firebaseServer.js';
 import { parseWavMetadata } from '../api/_lib/s3PrivateStorage.js';
-import { resolveOnStartScreeningDoc, locateScreeningForWebhook } from '../api/ai-screening.js';
+import {
+  resolveOnStartScreeningDoc,
+  locateScreeningForWebhook,
+  locatePublicScreeningByToken,
+  serializePublicSharedScreening,
+} from '../api/ai-screening.js';
 
 function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
   const bitsPerSample = 16;
@@ -701,4 +706,53 @@ test('Scenario 17: Grounded 10-point scorecard evaluates connected Q&A + resume 
   });
   assert.equal(normalized.dimensions.length, 5);
   assert.ok(normalized.overall_score >= 0 && normalized.overall_score <= 10);
+});
+
+test('Scenario 18: Public share token lookup and read-only serialization strip recruiter controls and costs', async () => {
+  const db = createInMemoryDb({
+    ai_screenings: {
+      scr_shared_1: {
+        id: 'scr_shared_1',
+        candidate_name: 'Aaradhya',
+        job_title: 'Full Stack Developer',
+        team_id: 'team_secret',
+        recruiter_id: 'rec_secret',
+        sarvam_attempt_id: 'att_secret',
+        estimated_cost_inr: 17.1,
+        recruiter_decision: 'Shortlist',
+        recruiter_notes: 'Private internal note',
+        recording_storage_key: 'ai-screenings/recordings/test.wav',
+        recording_status: 'available',
+        share_token: 'abc123def4567890fedcba0987654321',
+        share_enabled: true,
+        scorecard_json: { overall_score: 8.1, max_score: 10, score_band: 'Strong Match', dimensions: [] },
+      },
+      scr_disabled_1: {
+        id: 'scr_disabled_1',
+        share_token: 'disabled1234567890abcdef12345678',
+        share_enabled: false,
+      },
+    },
+  });
+
+  const found = await locatePublicScreeningByToken(db, 'abc123def4567890fedcba0987654321');
+  assert.equal(found?.data?.id, 'scr_shared_1');
+
+  const disabled = await locatePublicScreeningByToken(db, 'disabled1234567890abcdef12345678');
+  assert.equal(disabled, null);
+
+  const shortRejected = await locatePublicScreeningByToken(db, 'short');
+  assert.equal(shortRejected, null);
+
+  const sanitized = serializePublicSharedScreening(found.data);
+  assert.equal(sanitized.is_public_shared, true);
+  assert.equal(sanitized.candidate_name, 'Aaradhya');
+  assert.equal(sanitized.has_recording, true);
+  assert.equal(sanitized.scorecard_json.overall_score, 8.1);
+  assert.equal(sanitized.recruiter_decision, null);
+  assert.equal(sanitized.recruiter_notes, '');
+  assert.equal(sanitized.estimated_cost_inr, undefined);
+  assert.equal(sanitized.team_id, undefined);
+  assert.equal(sanitized.recruiter_id, undefined);
+  assert.equal(sanitized.recording_storage_key, undefined);
 });
