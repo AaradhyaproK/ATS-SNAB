@@ -107,6 +107,28 @@ export function assertSarvamConfigured() {
   return cfg;
 }
 
+function parseUnknownAgentVariablesFromError(message) {
+  const match = String(message || '').match(/Agent variables\s+['"]?\{([^}]+)\}['"]?\s+not found/i);
+  if (!match) return new Set();
+  const keys = match[1]
+    .split(',')
+    .map((part) => part.trim().replace(/^['"]|['"]$/g, ''))
+    .filter(Boolean);
+  return new Set(keys);
+}
+
+function extractSarvamErrorMessage(data, text, status) {
+  const rawErr =
+    data?.error?.data?.details ||
+    data?.error?.message ||
+    data?.detail ||
+    data?.message ||
+    data?.error ||
+    text ||
+    `Sarvam Outbound API returned HTTP ${status}`;
+  return typeof rawErr === 'string' ? rawErr : JSON.stringify(rawErr);
+}
+
 export async function createSarvamOutboundCall({
   candidatePhone,
   agentVariables,
@@ -132,51 +154,67 @@ export async function createSarvamOutboundCall({
     };
   }
 
-  const payload = {
-    app_config: {
-      app_id: cfg.appId,
-      app_version: cfg.appVersion,
-      connection_config: {
-        connection_id: cfg.connectionId,
-        agent_phone_number: normalizedAgentPhone,
-      },
-      agent_variables: agentVariables || {},
-    },
-    user_config: {
-      user_phone_number: normalizedUserPhone,
-    },
-    webhook_config: webhookConfig,
-  };
-
   const url = `${SARVAM_APPS_BASE}/outbounds/v1/orgs/${encodeURIComponent(cfg.orgId)}/workspaces/${encodeURIComponent(cfg.workspaceId)}/outbounds`;
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'X-API-Key': cfg.apiKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
+  const sendOutboundRequest = async (varsMap) => {
+    const payload = {
+      app_config: {
+        app_id: cfg.appId,
+        app_version: cfg.appVersion,
+        connection_config: {
+          connection_id: cfg.connectionId,
+          agent_phone_number: normalizedAgentPhone,
+        },
+        agent_variables: varsMap || {},
+      },
+      user_config: {
+        user_phone_number: normalizedUserPhone,
+      },
+      webhook_config: webhookConfig,
+    };
 
-  const text = await response.text().catch(() => '');
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = null;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'X-API-Key': cfg.apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const text = await response.text().catch(() => '');
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    return { response, text, data };
+  };
+
+  let currentVars = { ...(agentVariables || {}) };
+  let attempt = await sendOutboundRequest(currentVars);
+
+  // If the published Sarvam agent version only declares a subset of variables (e.g. v1 before publishing v3),
+  // prune only the unconfigured keys and let the on_start hook inject the full context cleanly.
+  if (!attempt.response.ok && attempt.response.status >= 400 && attempt.response.status < 500) {
+    const errText = extractSarvamErrorMessage(attempt.data, attempt.text, attempt.response.status);
+    const unknownKeys = parseUnknownAgentVariablesFromError(errText);
+    const hasPrunableKeys = Object.keys(currentVars).some((k) => unknownKeys.has(k));
+
+    if (hasPrunableKeys) {
+      currentVars = Object.fromEntries(
+        Object.entries(currentVars).filter(([k]) => !unknownKeys.has(k))
+      );
+      attempt = await sendOutboundRequest(currentVars);
+    }
   }
 
+  const { response, text, data } = attempt;
+
   if (!response.ok) {
-    const errMsg =
-      data?.error?.data?.details ||
-      data?.error?.message ||
-      data?.detail ||
-      data?.message ||
-      data?.error ||
-      text ||
-      `Sarvam Outbound API returned HTTP ${response.status}`;
-    const err = new Error(`Sarvam outbound call failed (${response.status}): ${typeof errMsg === 'string' ? errMsg : JSON.stringify(errMsg)}`);
+    const errMsg = extractSarvamErrorMessage(data, text, response.status);
+    const err = new Error(`Sarvam outbound call failed (${response.status}): ${errMsg}`);
     err.statusCode = response.status >= 400 && response.status < 500 ? 422 : 502;
     err.providerResponse = data || text;
     throw err;

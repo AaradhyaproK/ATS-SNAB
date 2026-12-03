@@ -526,3 +526,73 @@ test('Scenario 14: On-start hook resolves active screening via user_identifier p
   const matchedById = await resolveOnStartScreeningDoc(db, { screening_id: 'scr_old', user_identifier: '9876543210' });
   assert.equal(matchedById?.id, 'scr_old');
 });
+
+test('Scenario 15: Sarvam outbound retries once after pruning unconfigured agent_variables on 422', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'app_1';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918064265512';
+
+  const bodies = [];
+  try {
+    global.fetch = async (_url, opts) => {
+      const parsed = JSON.parse(opts.body);
+      bodies.push(parsed);
+      if (bodies.length === 1) {
+        return {
+          ok: false,
+          status: 422,
+          text: async () =>
+            JSON.stringify({
+              detail: "Agent variables '{'screening_id', 'candidate_name'}' not found in agent variables of app 'app_1'",
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ attempt_id: 'att_pruned_1' }),
+      };
+    };
+
+    const res = await createSarvamOutboundCall({
+      candidatePhone: '9876543210',
+      agentVariables: {
+        screening_id: 'scr_1',
+        candidate_name: 'Aaradhya',
+        user_name: 'Aaradhya',
+        job_title: 'React Dev',
+        job_location: 'Pune',
+      },
+      webhookUrl: 'https://www.interviewxpert.in/api/ai-screening/webhook',
+    });
+
+    assert.equal(res.attemptId, 'att_pruned_1');
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[1].app_config.agent_variables, {
+      user_name: 'Aaradhya',
+      job_title: 'React Dev',
+      job_location: 'Pune',
+    });
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

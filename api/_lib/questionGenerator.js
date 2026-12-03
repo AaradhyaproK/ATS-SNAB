@@ -517,15 +517,24 @@ export function buildSarvamAgentVariables({
     .map((q, idx) => `${idx + 1}. [${q.category}] ${q.question}`)
     .join('\n');
 
+  const candidateDisplayName = ctx.candidate_first_name || ctx.candidate_name || 'Candidate';
+  const summaryFallback =
+    ctx.resume_summary ||
+    (ctx.technical_skills?.length
+      ? `${ctx.total_experience_years !== null ? `${ctx.total_experience_years}y exp; ` : ''}Skills: ${ctx.technical_skills.slice(0, 8).join(', ')}`
+      : 'Not specified');
+
   return {
     screening_id: String(screeningId),
     platform_name: 'InterviewXpert',
     company_name: ctx.company_name || 'Hiring Team',
-    candidate_name: ctx.candidate_first_name || ctx.candidate_name || 'Candidate',
+    user_name: candidateDisplayName,
+    candidate_name: candidateDisplayName,
     job_title: ctx.job_title || 'Open Position',
     required_experience: ctx.required_experience || 'Not specified',
     required_skills: (ctx.required_skills || []).slice(0, 10).join(', ') || 'Role-relevant skills',
     job_location: ctx.job_location || 'Not specified',
+    resume_summary: summaryFallback.slice(0, 500),
     job_responsibilities: (ctx.job_responsibilities || []).slice(0, 3).join(' | ').slice(0, 450) || ctx.job_title,
     candidate_experience_years:
       ctx.total_experience_years !== null ? String(ctx.total_experience_years) : 'Not specified',

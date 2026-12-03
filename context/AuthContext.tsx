@@ -89,17 +89,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (currentUser) {
         let profileData: any = {};
         let userData: any = {};
+        let hasSameUidCache = false;
+        let sameUidCachedRole: string | undefined;
+
+        try {
+          const cachedRaw = localStorage.getItem(CACHED_PROFILE_KEY);
+          const parsedCached = cachedRaw ? JSON.parse(cachedRaw) : null;
+          if (parsedCached && parsedCached.uid === currentUser.uid) {
+            hasSameUidCache = true;
+            sameUidCachedRole = parsedCached.role;
+          } else if (cachedRaw) {
+            localStorage.removeItem(CACHED_PROFILE_KEY);
+          }
+        } catch (e) {}
 
         const updateCombined = () => {
           const combined = { ...userData, ...profileData };
-          let cachedRole: string | undefined;
-          try {
-            const cached = localStorage.getItem(CACHED_PROFILE_KEY);
-            if (cached) cachedRole = JSON.parse(cached)?.role;
-          } catch (e) {}
 
           const isAdminEmail = currentUser.email === 'admin@snab.co.in' || currentUser.email === 'admin@dsauce.io' || currentUser.email?.includes('admin');
-          const resolvedRole = combined.role || cachedRole || (isAdminEmail ? 'admin' : undefined);
+          const resolvedRole = combined.role || (hasSameUidCache ? sameUidCachedRole : undefined) || (isAdminEmail ? 'admin' : undefined);
           const resolvedName = combined.name || combined.displayName || currentUser.displayName || 'User';
           const resolvedPhone = combined.phoneNumber || combined.phone || combined.contactNumber || currentUser.phoneNumber || '';
 
@@ -119,19 +127,34 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } catch (e) {}
         };
 
-        // Immediately populate fallback userProfile from user object so routes don't block
-        updateCombined();
+        if (hasSameUidCache) {
+          // Immediately populate fallback userProfile only when cached profile belongs to the same UID
+          updateCombined();
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
+
+        let userLoaded = false;
+        let profileLoaded = false;
+        const markLoadedIfReady = () => {
+          if (userLoaded && profileLoaded) {
+            setLoading(false);
+          }
+        };
 
         unSubProfile = onSnapshot(
           doc(db, 'profiles', currentUser.uid),
           (docSnap) => {
             if (docSnap.exists()) profileData = docSnap.data();
+            profileLoaded = true;
             updateCombined();
-            setLoading(false);
+            markLoadedIfReady();
           },
           async () => {
             await fetchProfile(currentUser.uid);
-            setLoading(false);
+            profileLoaded = true;
+            markLoadedIfReady();
           }
         );
 
@@ -139,11 +162,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           doc(db, 'users', currentUser.uid),
           (docSnap) => {
             if (docSnap.exists()) userData = docSnap.data();
+            userLoaded = true;
             updateCombined();
-            setLoading(false);
+            markLoadedIfReady();
           },
           () => {
-            setLoading(false);
+            userLoaded = true;
+            markLoadedIfReady();
           }
         );
       } else {
@@ -151,8 +176,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           localStorage.removeItem(CACHED_PROFILE_KEY);
         } catch (e) {}
+        setLoading(false);
       }
-      setLoading(false);
     });
 
     return () => {
