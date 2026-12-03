@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertCircle,
+  Award,
   Calendar,
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   FileAudio,
   Globe,
   Loader2,
@@ -438,16 +441,69 @@ export const AiScreeningTab: React.FC<AiScreeningTabProps> = ({
           </select>
         </div>
 
-        <button
-          type="button"
-          onClick={handleManualSync}
-          disabled={syncing}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
-        >
-          <RefreshCw size={12} className={syncing ? 'animate-spin' : ''} />
-          <span>{syncing ? 'Syncing...' : 'Sync Status & Recording'}</span>
-        </button>
+        <div className="flex items-center gap-2 flex-wrap">
+          <Link
+            to={`/recruiter/ai-screening/${activeScreening.id}`}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#111215] dark:bg-white text-[#D4F82C] dark:text-[#111215] text-xs font-bold hover:opacity-90"
+          >
+            <ExternalLink size={12} />
+            <span>Open Dedicated Report</span>
+          </Link>
+
+          <button
+            type="button"
+            onClick={handleManualSync}
+            disabled={syncing}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-500/20 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw size={12} className={syncing ? 'animate-spin' : ''} />
+            <span>{syncing ? 'Syncing...' : 'Sync Status & Recording'}</span>
+          </button>
+        </div>
       </div>
+
+      {activeScreening.scorecard_json &&
+        activeScreening.scorecard_json.score_band !== 'Not Evaluated' && (
+          <div className="p-4 rounded-xl border border-[#E4E7DC] dark:border-white/10 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="px-3 py-2 rounded-xl bg-[#D4F82C] text-[#111215] font-mono text-center shrink-0">
+                <div className="text-lg font-black leading-none">
+                  {activeScreening.scorecard_json.overall_score.toFixed(1)}
+                  <span className="text-xs font-bold">/10</span>
+                </div>
+                <div className="text-[10px] font-extrabold uppercase mt-0.5">
+                  {activeScreening.scorecard_json.score_band}
+                </div>
+              </div>
+              <div className="min-w-0 space-y-1">
+                <div className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Award size={13} className="text-emerald-600 dark:text-emerald-400" />
+                  <span>Grounded AI Scorecard</span>
+                </div>
+                <p className="text-xs text-gray-600 dark:text-gray-300 line-clamp-2">
+                  {activeScreening.scorecard_json.verdict_headline}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeScreening.scorecard_json.dimensions.map((d) => (
+                <span
+                  key={d.key}
+                  className="text-[11px] font-semibold px-2 py-1 rounded-lg bg-gray-100 dark:bg-white/5 border border-gray-200 dark:border-white/10 text-slate-800 dark:text-gray-200"
+                >
+                  {d.label.split(' ')[0]}: <strong>{d.score.toFixed(1)}</strong>
+                </span>
+              ))}
+              <Link
+                to={`/recruiter/ai-screening/${activeScreening.id}`}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold text-emerald-700 dark:text-emerald-300 hover:underline"
+              >
+                <span>Full Scorecard Breakdown →</span>
+              </Link>
+            </div>
+          </div>
+        )}
 
       {/* A. CALL DETAILS */}
       <section className="p-4 rounded-xl border border-gray-200 dark:border-white/10 bg-white dark:bg-[#111114] space-y-3">
@@ -556,10 +612,13 @@ export const AiScreeningTab: React.FC<AiScreeningTabProps> = ({
                 preload="metadata"
                 onError={handleAudioElementError}
                 onLoadedMetadata={(e) => {
+                  e.currentTarget.playbackRate = playbackRate;
                   const d = e.currentTarget.duration;
                   if (Number.isFinite(d) && d > 0) setDuration(d);
                 }}
                 onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
                 onEnded={() => setIsPlaying(false)}
               />
             )}

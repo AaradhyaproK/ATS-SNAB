@@ -157,6 +157,13 @@ function serializeScreeningForClient(docData) {
           total_experience_years: sanitized_context_json.total_experience_years,
           current_role: sanitized_context_json.current_role,
           current_company: sanitized_context_json.current_company,
+          candidate_skills: sanitized_context_json.technical_skills || [],
+          candidate_projects: (sanitized_context_json.projects || []).map((p) =>
+            typeof p === 'string' ? p : p?.name || ''
+          ).filter(Boolean),
+          required_skills: sanitized_context_json.required_skills || [],
+          required_experience: sanitized_context_json.required_experience || '',
+          job_location: sanitized_context_json.job_location || '',
         }
       : null,
     final_agent_variables_keys: final_agent_variables ? Object.keys(final_agent_variables) : [],
@@ -574,6 +581,30 @@ async function handleOnStart(req, res) {
   });
 }
 
+export async function locateScreeningForWebhook(db, { metadataScreeningId, attemptId, interactionId }) {
+  if (metadataScreeningId) {
+    const s = await db.collection('ai_screenings').doc(metadataScreeningId).get();
+    if (s.exists) return s;
+  }
+  if (attemptId) {
+    const q = await db
+      .collection('ai_screenings')
+      .where('sarvam_attempt_id', '==', attemptId)
+      .limit(1)
+      .get();
+    if (!q.empty) return q.docs[0];
+  }
+  if (interactionId) {
+    const q = await db
+      .collection('ai_screenings')
+      .where('sarvam_interaction_id', '==', interactionId)
+      .limit(1)
+      .get();
+    if (!q.empty) return q.docs[0];
+  }
+  return null;
+}
+
 async function handleWebhook(req, res) {
   if (req.method !== 'POST') {
     throw new HttpError(405, 'Method Not Allowed. Use POST.');
@@ -585,6 +616,7 @@ async function handleWebhook(req, res) {
 
   const signatureHeader = String(req.headers?.['sarvam-signature'] || req.headers?.['Sarvam-Signature'] || '');
   const timestampHeader = String(req.headers?.['sarvam-timestamp'] || req.headers?.['Sarvam-Timestamp'] || '');
+  const hasSignedHeaders = Boolean(signatureHeader || timestampHeader);
 
   const sigCheck = verifySarvamWebhookSignature({
     rawBodyBuffer: rawBuffer,
@@ -605,23 +637,69 @@ async function handleWebhook(req, res) {
 
   const eventRef = db.collection('ai_screening_webhook_events').doc(eventHash);
 
+  // Sarvam /outbounds/v1 webhooks with inline `webhook_config.url` arrive unsigned (no Sarvam-Signature).
+  // Never trust an unsigned body directly: if signature headers are absent and a real attempt_id matches
+  // an existing screening record, treat it only as a wake-up signal and verify via Sarvam Analytics API.
   if (!sigCheck.valid) {
+    let matchedUnsignedSnap = null;
+    if (!hasSignedHeaders && (attemptId || metadataScreeningId)) {
+      const candidateSnap = await locateScreeningForWebhook(db, {
+        metadataScreeningId,
+        attemptId,
+        interactionId: null,
+      });
+      const storedAttemptId = candidateSnap?.data()?.sarvam_attempt_id;
+      if (candidateSnap && attemptId && storedAttemptId === attemptId) {
+        matchedUnsignedSnap = candidateSnap;
+      }
+    }
+
+    if (!matchedUnsignedSnap) {
+      await eventRef.set({
+        id: eventHash,
+        sarvam_attempt_id: attemptId,
+        sarvam_interaction_id: interactionId,
+        event_type: 'sarvam_outbound_webhook',
+        status: webhookStatus,
+        signature_valid: false,
+        signature_error: sigCheck.reason,
+        processing_status: 'rejected',
+        received_at: getServerTimestamp(),
+        received_at_ms: Date.now(),
+      }, { merge: true }).catch(() => {});
+
+      return res.status(401).json({
+        success: false,
+        error: sigCheck.reason || 'Invalid webhook signature.',
+      });
+    }
+
     await eventRef.set({
       id: eventHash,
+      screening_id: matchedUnsignedSnap.id,
       sarvam_attempt_id: attemptId,
       sarvam_interaction_id: interactionId,
-      event_type: 'sarvam_outbound_webhook',
+      event_type: 'sarvam_outbound_webhook_unsigned_wakeup',
       status: webhookStatus,
       signature_valid: false,
-      signature_error: sigCheck.reason,
-      processing_status: 'rejected',
+      processing_status: 'verifying_via_analytics_api',
       received_at: getServerTimestamp(),
       received_at_ms: Date.now(),
     }, { merge: true }).catch(() => {});
 
-    return res.status(401).json({
-      success: false,
-      error: sigCheck.reason || 'Invalid webhook signature.',
+    const synced = await syncScreeningWithSarvamIfNeeded(db, matchedUnsignedSnap, true);
+    await eventRef.set({
+      processing_status: 'verified_via_analytics_api',
+      processed_at: getServerTimestamp(),
+    }, { merge: true }).catch(() => {});
+
+    return res.status(200).json({
+      received: true,
+      verifiedVia: 'sarvam_analytics_api',
+      eventId: eventHash,
+      screeningId: matchedUnsignedSnap.id,
+      callStatus: synced?.call_status || null,
+      recordingStatus: synced?.recording_status || null,
     });
   }
 
@@ -671,27 +749,11 @@ async function handleWebhook(req, res) {
   }
 
   // Locate associated screening document
-  let screeningSnap = null;
-  if (metadataScreeningId) {
-    const s = await db.collection('ai_screenings').doc(metadataScreeningId).get();
-    if (s.exists) screeningSnap = s;
-  }
-  if (!screeningSnap && attemptId) {
-    const q = await db
-      .collection('ai_screenings')
-      .where('sarvam_attempt_id', '==', attemptId)
-      .limit(1)
-      .get();
-    if (!q.empty) screeningSnap = q.docs[0];
-  }
-  if (!screeningSnap && interactionId) {
-    const q = await db
-      .collection('ai_screenings')
-      .where('sarvam_interaction_id', '==', interactionId)
-      .limit(1)
-      .get();
-    if (!q.empty) screeningSnap = q.docs[0];
-  }
+  const screeningSnap = await locateScreeningForWebhook(db, {
+    metadataScreeningId,
+    attemptId,
+    interactionId,
+  });
 
   if (!screeningSnap) {
     await eventRef.set(

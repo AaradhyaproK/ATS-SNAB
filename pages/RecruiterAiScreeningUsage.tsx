@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
+  Award,
   CheckCircle2,
   Clock,
   DollarSign,
+  ExternalLink,
   FileAudio,
   Loader2,
   PhoneCall,
@@ -22,6 +25,7 @@ function formatMinutes(seconds = 0) {
 }
 
 export const RecruiterAiScreeningUsage: React.FC = () => {
+  const navigate = useNavigate();
   const [usage, setUsage] = useState<AiScreeningUsageResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>('');
@@ -221,42 +225,82 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                       <th className="px-4 py-3">Job</th>
                       <th className="px-4 py-3">Language</th>
                       <th className="px-4 py-3">Status</th>
+                      <th className="px-4 py-3">Score (/10)</th>
                       <th className="px-4 py-3">Duration</th>
                       <th className="px-4 py-3">Recording</th>
                       <th className="px-4 py-3">Decision</th>
                       <th className="px-4 py-3 text-right">Est. Cost</th>
+                      <th className="px-4 py-3 text-right">AI Report</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E4E7DC]">
                     {usage.recentCalls.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="px-4 py-8 text-center text-[#73766C]">
+                        <td colSpan={10} className="px-4 py-8 text-center text-[#73766C]">
                           No outbound AI screening calls recorded yet.
                         </td>
                       </tr>
                     ) : (
-                      usage.recentCalls.map((call) => (
-                        <tr key={call.id} className="hover:bg-[#F8F9F5]/80">
-                          <td className="px-4 py-3">
-                            <div className="font-bold text-[#111215]">{call.candidate_name}</div>
-                            <div className="text-[11px] font-mono text-[#73766C]">{call.candidate_phone}</div>
-                          </td>
-                          <td className="px-4 py-3 font-medium">{call.job_title}</td>
-                          <td className="px-4 py-3">{call.detected_language || call.language}</td>
-                          <td className="px-4 py-3 capitalize font-semibold">{call.call_status.replace(/_/g, ' ')}</td>
-                          <td className="px-4 py-3 font-mono">{call.call_duration || 0}s</td>
-                          <td className="px-4 py-3">
-                            <span className="inline-flex items-center gap-1 text-[11px]">
-                              <FileAudio size={12} className="text-emerald-600" />
-                              {call.recording_status}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3">{call.recruiter_decision || 'Pending'}</td>
-                          <td className="px-4 py-3 text-right font-mono font-bold">
-                            ₹{Number(call.estimated_cost_inr || 0).toFixed(2)}
-                          </td>
-                        </tr>
-                      ))
+                      usage.recentCalls.map((call) => {
+                        const sc = call.scorecard_json;
+                        const evaluated = Boolean(
+                          sc && sc.score_band !== 'Not Evaluated' && sc.scorer !== 'not_evaluated'
+                        );
+                        return (
+                          <tr
+                            key={call.id}
+                            onClick={() => navigate(`/recruiter/ai-screening/${call.id}`)}
+                            className="hover:bg-[#F8F9F5] cursor-pointer transition-colors"
+                          >
+                            <td className="px-4 py-3">
+                              <div className="font-bold text-[#111215]">{call.candidate_name}</div>
+                              <div className="text-[11px] font-mono text-[#73766C]">{call.candidate_phone}</div>
+                            </td>
+                            <td className="px-4 py-3 font-medium">{call.job_title}</td>
+                            <td className="px-4 py-3">{call.detected_language || call.language}</td>
+                            <td className="px-4 py-3 capitalize font-semibold">{call.call_status.replace(/_/g, ' ')}</td>
+                            <td className="px-4 py-3">
+                              {evaluated && sc ? (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-extrabold border ${
+                                    sc.overall_score >= 7.5
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : sc.overall_score >= 5.5
+                                        ? 'bg-[#D4F82C]/45 text-[#111215] border-[#a8ca12]'
+                                        : 'bg-amber-50 text-amber-800 border-amber-200'
+                                  }`}
+                                >
+                                  <Award size={11} />
+                                  <span>{sc.overall_score.toFixed(1)}/10</span>
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-[#73766C]">—</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 font-mono">{call.call_duration || 0}s</td>
+                            <td className="px-4 py-3">
+                              <span className="inline-flex items-center gap-1 text-[11px]">
+                                <FileAudio size={12} className="text-emerald-600" />
+                                {call.recording_status}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3">{call.recruiter_decision || 'Pending'}</td>
+                            <td className="px-4 py-3 text-right font-mono font-bold">
+                              ₹{Number(call.estimated_cost_inr || 0).toFixed(2)}
+                            </td>
+                            <td className="px-4 py-3 text-right">
+                              <Link
+                                to={`/recruiter/ai-screening/${call.id}`}
+                                onClick={(e) => e.stopPropagation()}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-bold"
+                              >
+                                <span>Open Report</span>
+                                <ExternalLink size={11} />
+                              </Link>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

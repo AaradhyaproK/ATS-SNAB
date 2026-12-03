@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  ExternalLink,
   Globe,
   Loader2,
   Phone,
@@ -533,18 +535,31 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {item.scorecard_json &&
+                      item.scorecard_json.score_band !== 'Not Evaluated' && (
+                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-[#D4F82C]/60 text-[#111215] border border-[#a8ca12]">
+                          {item.scorecard_json.overall_score.toFixed(1)}/10 · {item.scorecard_json.score_band}
+                        </span>
+                      )}
                     {item.recruiter_decision && (
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20">
                         {item.recruiter_decision}
                       </span>
                     )}
+                    <Link
+                      to={`/recruiter/ai-screening/${item.id}`}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#111215] dark:text-[#D4F82C] hover:underline"
+                    >
+                      <span>Full Report</span>
+                      <ExternalLink size={11} />
+                    </Link>
                     {onOpenResultsTab && (
                       <button
                         type="button"
                         onClick={() => onOpenResultsTab(item.id)}
                         className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
                       >
-                        View Screening Report →
+                        Quick Tab →
                       </button>
                     )}
                   </div>

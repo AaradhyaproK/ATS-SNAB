@@ -441,6 +441,26 @@ export interface AiScreeningStructuredSummary {
   potential_follow_up_questions: string[];
 }
 
+export interface AiScreeningScoreDimension {
+  key: 'resume_match' | 'qa_depth' | 'technical_jd_fit' | 'communication_clarity' | 'logistics_readiness';
+  label: string;
+  score: number;
+  max_score: 10;
+  weight_percent: number;
+  rationale: string;
+  evidence: string[];
+}
+
+export interface AiScreeningScorecard {
+  overall_score: number;
+  max_score: 10;
+  score_band: 'Strong Match' | 'Promising' | 'Needs Review' | 'Low Match' | 'Not Evaluated';
+  verdict_headline: string;
+  dimensions: AiScreeningScoreDimension[];
+  evaluated_at: string;
+  scorer: 'bedrock_mantle' | 'deterministic_grounded' | 'not_evaluated';
+}
+
 export interface AiScreeningRecord {
   id: string;
   candidate_id: string;
@@ -470,6 +490,7 @@ export interface AiScreeningRecord {
   extracted_answers_json: AiScreeningExtractedAnswers | null;
   screening_summary: string;
   structured_summary_json?: AiScreeningStructuredSummary | null;
+  scorecard_json?: AiScreeningScorecard | null;
   has_recording?: boolean;
   recording_status: AiScreeningRecordingStatus;
   recording_duration_seconds?: number | null;
@@ -496,6 +517,11 @@ export interface AiScreeningRecord {
     total_experience_years: number | null;
     current_role: string;
     current_company: string;
+    candidate_skills?: string[];
+    candidate_projects?: string[];
+    required_skills?: string[];
+    required_experience?: string;
+    job_location?: string;
   } | null;
   created_at?: any;
   updated_at?: any;

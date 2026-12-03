@@ -14,6 +14,8 @@ import {
   generatePersonalizedScreeningQuestions,
   buildSarvamAgentVariables,
   extractStructuredScreeningResult,
+  buildDeterministicGroundedScorecard,
+  normalizeScorecard,
 } from '../api/_lib/questionGenerator.js';
 import {
   computeEstimatedCostInr,
@@ -27,7 +29,7 @@ import {
 } from '../api/_lib/screeningSync.js';
 import { canAccessRecord } from '../api/_lib/firebaseServer.js';
 import { parseWavMetadata } from '../api/_lib/s3PrivateStorage.js';
-import { resolveOnStartScreeningDoc } from '../api/ai-screening.js';
+import { resolveOnStartScreeningDoc, locateScreeningForWebhook } from '../api/ai-screening.js';
 
 function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
   const bitsPerSample = 16;
@@ -595,4 +597,108 @@ test('Scenario 15: Sarvam outbound retries once after pruning unconfigured agent
       else process.env[k] = v;
     }
   }
+});
+
+test('Scenario 16: Webhook lookup matches attempt_id for unsigned wake-up & rejects mismatched IDs', async () => {
+  const db = createInMemoryDb({
+    ai_screenings: {
+      scr_real_1: {
+        id: 'scr_real_1',
+        sarvam_attempt_id: 'att_real_999',
+        sarvam_interaction_id: null,
+        call_status: 'initiated',
+      },
+    },
+  });
+
+  const matched = await locateScreeningForWebhook(db, {
+    metadataScreeningId: 'scr_real_1',
+    attemptId: 'att_real_999',
+    interactionId: null,
+  });
+  assert.equal(matched?.id, 'scr_real_1');
+
+  const unmatched = await locateScreeningForWebhook(db, {
+    metadataScreeningId: 'scr_unknown',
+    attemptId: 'att_fake',
+    interactionId: null,
+  });
+  assert.equal(unmatched, null);
+});
+
+test('Scenario 17: Grounded 10-point scorecard evaluates connected Q&A + resume matches without fabricating failed calls', async () => {
+  const noAnswerCard = buildDeterministicGroundedScorecard({
+    callStatus: 'no_answer',
+    transcriptTurns: [],
+    extractedAnswers: null,
+    candidateContext: { required_skills: ['React', 'Node.js'] },
+  });
+  assert.equal(noAnswerCard.overall_score, 0);
+  assert.equal(noAnswerCard.score_band, 'Not Evaluated');
+  assert.equal(noAnswerCard.scorer, 'not_evaluated');
+  assert.deepEqual(noAnswerCard.dimensions, []);
+
+  const connectedCard = buildDeterministicGroundedScorecard({
+    callStatus: 'completed',
+    transcriptTurns: [
+      { speaker: 'ai', original_text: 'Tell me about your React and Node experience.' },
+      {
+        speaker: 'candidate',
+        original_text:
+          'I built production React, TypeScript, and Node.js backend services with PostgreSQL over 3 years at ABC Corp.',
+      },
+      { speaker: 'ai', original_text: 'What is your notice period and location?' },
+      {
+        speaker: 'candidate',
+        original_text: 'My notice period is 15 days and I am based in Pune. Expecting 12 LPA.',
+      },
+    ],
+    extractedAnswers: {
+      notice_period: '15 days',
+      current_location: 'Pune',
+      total_experience: '3 years',
+      current_company: 'ABC Corp',
+      technical_skills: ['React', 'TypeScript', 'Node.js'],
+      project_experience: ['ATS Platform'],
+      salary_expectation: '12 LPA',
+      job_interest: 'Yes, very interested',
+      preferred_language: 'English',
+      qa_pairs: [
+        {
+          question: 'Tell me about React and Node experience.',
+          candidate_answer: '3 years building React, TypeScript, and Node.js APIs.',
+          answered: true,
+        },
+        {
+          question: 'What is your notice period and location?',
+          candidate_answer: '15 days notice, Pune.',
+          answered: true,
+        },
+      ],
+    },
+    candidateContext: {
+      resume_analysis_status: 'analyzed',
+      total_experience_years: 3,
+      current_company: 'ABC Corp',
+      technical_skills: ['React', 'TypeScript', 'Node.js'],
+      projects: ['ATS Platform'],
+      required_skills: ['React', 'TypeScript', 'Node.js'],
+    },
+  });
+
+  assert.equal(connectedCard.max_score, 10);
+  assert.equal(connectedCard.dimensions.length, 5);
+  assert.ok(connectedCard.overall_score >= 7.5 && connectedCard.overall_score <= 10);
+  assert.equal(connectedCard.score_band, 'Strong Match');
+  assert.equal(
+    connectedCard.dimensions.reduce((s, d) => s + d.weight_percent, 0),
+    100
+  );
+
+  const normalized = normalizeScorecard({
+    overall_score: 99,
+    dimensions: [{ key: 'resume_match', score: 8.4, rationale: 'Aligned resume.', evidence: ['ABC Corp'] }],
+  });
+  assert.equal(normalized.dimensions.length, 5);
+  assert.ok(normalized.overall_score >= 0 && normalized.overall_score <= 10);
 });

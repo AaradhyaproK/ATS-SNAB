@@ -571,6 +571,190 @@ export function createEmptyExtractedAnswers(preferredLanguage = null) {
   };
 }
 
+const SCORECARD_DIMENSION_SPECS = [
+  { key: 'resume_match', label: 'Resume & Experience Match', weight_percent: 20 },
+  { key: 'qa_depth', label: 'Q&A Depth & Problem Solving', weight_percent: 30 },
+  { key: 'technical_jd_fit', label: 'JD Skills & Stack Alignment', weight_percent: 25 },
+  { key: 'communication_clarity', label: 'Communication & Clarity', weight_percent: 15 },
+  { key: 'logistics_readiness', label: 'Availability, Location & Pay Fit', weight_percent: 10 },
+];
+
+function clampScore10(val, fallback = 5) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.round(Math.min(10, Math.max(0, num)) * 10) / 10;
+}
+
+function resolveScoreBand(overall) {
+  if (overall >= 7.5) return 'Strong Match';
+  if (overall >= 6.0) return 'Promising';
+  if (overall >= 4.0) return 'Needs Review';
+  return 'Low Match';
+}
+
+export function normalizeScorecard(rawScorecard, fallbackDimensions = [], scorer = 'bedrock_mantle') {
+  const incomingList = Array.isArray(rawScorecard?.dimensions) ? rawScorecard.dimensions : [];
+  const dimensions = SCORECARD_DIMENSION_SPECS.map((spec) => {
+    const inc = incomingList.find((d) => d?.key === spec.key) || {};
+    const fb = fallbackDimensions.find((d) => d?.key === spec.key) || {};
+    const score = clampScore10(
+      inc?.score !== undefined && inc?.score !== null ? inc.score : fb.score,
+      5
+    );
+    const rationale =
+      String(inc?.rationale || fb.rationale || '').trim() ||
+      'Evaluated based on observed screening responses and role context.';
+    const evidence = Array.isArray(inc?.evidence) && inc.evidence.length > 0
+      ? inc.evidence.map((e) => String(e || '').trim()).filter(Boolean).slice(0, 4)
+      : Array.isArray(fb.evidence)
+        ? fb.evidence
+        : [];
+    return {
+      key: spec.key,
+      label: spec.label,
+      score,
+      max_score: 10,
+      weight_percent: spec.weight_percent,
+      rationale,
+      evidence,
+    };
+  });
+
+  const weighted = dimensions.reduce(
+    (sum, d) => sum + d.score * (d.weight_percent / 100),
+    0
+  );
+  const overall = Math.round(weighted * 10) / 10;
+  const band = resolveScoreBand(overall);
+
+  return {
+    overall_score: overall,
+    max_score: 10,
+    score_band: band,
+    verdict_headline:
+      String(rawScorecard?.verdict_headline || '').trim() ||
+      `AI screening composite score ${overall.toFixed(1)}/10 (${band}) — advisory assessment for human review.`,
+    dimensions,
+    evaluated_at: new Date().toISOString(),
+    scorer,
+  };
+}
+
+export function buildDeterministicGroundedScorecard({
+  callStatus,
+  transcriptTurns = [],
+  extractedAnswers = null,
+  candidateContext = {},
+}) {
+  const candidateTurns = (transcriptTurns || []).filter((t) => t.speaker === 'candidate');
+  if (
+    !['connected', 'completed', 'disconnected', 'consent_declined'].includes(callStatus) ||
+    candidateTurns.length === 0
+  ) {
+    return {
+      overall_score: 0,
+      max_score: 10,
+      score_band: 'Not Evaluated',
+      verdict_headline: 'No candidate screening responses were collected on this call.',
+      dimensions: [],
+      evaluated_at: new Date().toISOString(),
+      scorer: 'not_evaluated',
+    };
+  }
+
+  const reqSkills = Array.isArray(candidateContext?.required_skills)
+    ? candidateContext.required_skills
+    : [];
+  const candSkills = Array.from(
+    new Set([
+      ...(Array.isArray(candidateContext?.technical_skills) ? candidateContext.technical_skills : []),
+      ...(Array.isArray(extractedAnswers?.technical_skills) ? extractedAnswers.technical_skills : []),
+    ])
+  );
+  const matchedSkills = reqSkills.filter((req) =>
+    candSkills.some(
+      (cs) =>
+        cs.toLowerCase().includes(req.toLowerCase()) ||
+        req.toLowerCase().includes(cs.toLowerCase())
+    )
+  );
+
+  const qaPairs = Array.isArray(extractedAnswers?.qa_pairs) ? extractedAnswers.qa_pairs : [];
+  const answeredPairs = qaPairs.filter((p) => p?.answered && p?.candidate_answer);
+  const answerRatio = qaPairs.length > 0 ? answeredPairs.length / qaPairs.length : Math.min(1, candidateTurns.length / 6);
+  const avgTurnWords =
+    candidateTurns.reduce((sum, t) => sum + String(t.original_text || '').split(/\s+/).filter(Boolean).length, 0) /
+    Math.max(1, candidateTurns.length);
+
+  const resumeScore = clampScore10(
+    4.5 +
+      (candidateContext?.resume_analysis_status === 'analyzed' ? 2.5 : candidateContext?.resume_analysis_status === 'partial' ? 1.5 : 0.5) +
+      (candidateContext?.projects?.length || extractedAnswers?.project_experience?.length ? 1.5 : 0) +
+      (candidateContext?.total_experience_years !== null && candidateContext?.total_experience_years !== undefined ? 1 : 0)
+  );
+
+  const qaScore = clampScore10(3.5 + answerRatio * 4.5 + Math.min(2, avgTurnWords / 15));
+
+  const skillRatio = reqSkills.length > 0 ? matchedSkills.length / Math.min(reqSkills.length, 6) : Math.min(1, candSkills.length / 5);
+  const techScore = clampScore10(3.5 + Math.min(1, skillRatio) * 5 + (extractedAnswers?.project_experience?.length ? 1.5 : 0));
+
+  const commScore = clampScore10(4.5 + Math.min(3, candidateTurns.length * 0.35) + Math.min(2.5, avgTurnWords / 12));
+
+  const logisticsCount = [
+    extractedAnswers?.notice_period,
+    extractedAnswers?.current_location,
+    extractedAnswers?.salary_expectation,
+    extractedAnswers?.job_interest,
+  ].filter(Boolean).length;
+  const logisticsScore = clampScore10(4 + logisticsCount * 1.4);
+
+  const dimensions = [
+    {
+      key: 'resume_match',
+      score: resumeScore,
+      rationale: `Profile analysis status is "${candidateContext?.resume_analysis_status || 'partial'}" with ${candSkills.length} listed/discussed skills and ${candidateContext?.projects?.length || extractedAnswers?.project_experience?.length || 0} project highlight(s).`,
+      evidence: [
+        candidateContext?.current_company || extractedAnswers?.current_company
+          ? `Company context: ${candidateContext?.current_company || extractedAnswers?.current_company}`
+          : 'No prior employer verified on file',
+      ],
+    },
+    {
+      key: 'qa_depth',
+      score: qaScore,
+      rationale: `Candidate completed ${candidateTurns.length} conversational turns (avg ~${Math.round(avgTurnWords)} words/turn) and addressed ${answeredPairs.length} of ${qaPairs.length || candidateTurns.length} tracked prompts.`,
+      evidence: answeredPairs.slice(0, 2).map((p) => String(p.candidate_answer).slice(0, 120)),
+    },
+    {
+      key: 'technical_jd_fit',
+      score: techScore,
+      rationale:
+        reqSkills.length > 0
+          ? `Matched ${matchedSkills.length} of ${reqSkills.length} JD skill keywords (${matchedSkills.slice(0, 5).join(', ') || 'partial overlap'}).`
+          : `Candidate discussed ${candSkills.slice(0, 5).join(', ') || 'general stack experience'}.`,
+      evidence: matchedSkills.slice(0, 4).map((s) => `Matched skill: ${s}`),
+    },
+    {
+      key: 'communication_clarity',
+      score: commScore,
+      rationale: `Maintained ${candidateTurns.length} spoken turn(s) in ${extractedAnswers?.preferred_language || 'call language'} with ~${Math.round(avgTurnWords)} words per reply.`,
+      evidence: candidateTurns.slice(0, 2).map((t) => String(t.original_text || '').slice(0, 110)),
+    },
+    {
+      key: 'logistics_readiness',
+      score: logisticsScore,
+      rationale: `Captured ${logisticsCount}/4 core logistics signals (notice period, location, pay expectation, interest).`,
+      evidence: [
+        extractedAnswers?.notice_period ? `Notice: ${extractedAnswers.notice_period}` : null,
+        extractedAnswers?.current_location ? `Location: ${extractedAnswers.current_location}` : null,
+        extractedAnswers?.salary_expectation ? `Expectation: ${extractedAnswers.salary_expectation}` : null,
+      ].filter(Boolean),
+    },
+  ];
+
+  return normalizeScorecard({ dimensions }, dimensions, 'deterministic_grounded');
+}
+
 export async function extractStructuredScreeningResult({
   callStatus,
   transcriptTurns,
@@ -607,6 +791,12 @@ export async function extractStructuredScreeningResult({
         missing_information: ['No candidate answers captured on call'],
         potential_follow_up_questions: [],
       },
+      scorecard: buildDeterministicGroundedScorecard({
+        callStatus,
+        transcriptTurns,
+        extractedAnswers: empty,
+        candidateContext,
+      }),
     };
   }
 
@@ -620,19 +810,21 @@ export async function extractStructuredScreeningResult({
 
   if (!clientBundle) {
     const fallback = {
-      notice_period: cleanStrOrNull(vars.notice_period),
-      current_location: cleanStrOrNull(vars.current_location),
+      notice_period: cleanStrOrNull(vars.notice_period || vars.notice_period_availability),
+      current_location: cleanStrOrNull(vars.current_location || vars.location_fit),
       total_experience: cleanStrOrNull(vars.total_experience),
-      relevant_experience: cleanStrOrNull(vars.relevant_experience),
+      relevant_experience: cleanStrOrNull(vars.relevant_experience || vars.experience_notes),
       current_company: cleanStrOrNull(vars.current_company),
       technical_skills: toStringArray(vars.technical_skills, 15),
       project_experience: toStringArray(vars.project_experience, 10),
       salary_expectation: cleanStrOrNull(vars.salary_expectation),
-      job_interest: cleanStrOrNull(vars.job_interest),
-      joining_availability: cleanStrOrNull(vars.joining_availability),
+      job_interest: cleanStrOrNull(vars.job_interest || vars.interest_level),
+      joining_availability: cleanStrOrNull(vars.joining_availability || vars.notice_period_availability),
       preferred_language: cleanStrOrNull(vars.preferred_language) || preferredLanguage || null,
       candidate_questions: toStringArray(vars.candidate_questions, 10),
-      screening_summary: `Screening call captured ${candidateTurns.length} candidate responses.`,
+      screening_summary:
+        cleanStrOrNull(vars.call_summary) ||
+        `Screening call captured ${candidateTurns.length} candidate responses.`,
       follow_up_required: true,
       qa_pairs: [],
     };
@@ -646,16 +838,23 @@ export async function extractStructuredScreeningResult({
         missing_information: [],
         potential_follow_up_questions: [],
       },
+      scorecard: buildDeterministicGroundedScorecard({
+        callStatus,
+        transcriptTurns,
+        extractedAnswers: fallback,
+        candidateContext,
+      }),
     };
   }
 
-  const systemInstruction = `You extract structured candidate screening information strictly from a real voice call transcript.
+  const systemInstruction = `You extract structured candidate screening information and produce an objective 10-point evaluation strictly grounded in the candidate's resume context, job description, and real call transcript.
 STRICT ACCURACY RULES:
 1. Only extract facts EXPLICITLY stated by the candidate in the transcript (or confirmed via final_agent_variables from the call).
 2. If the candidate did NOT provide an answer for a field, output null (or [] for arrays). NEVER invent, infer from the resume, or guess missing answers.
 3. Preserve candidate-stated answers in qa_pairs verbatim/faithfully and clearly separate them from AI summary commentary.
-4. NEVER recommend automatic rejection. Provide objective observations, missing information, and helpful follow-up questions for the human recruiter.
-5. Output valid JSON only matching this exact structure:
+4. Score each of the 5 scorecard dimensions from 0.0 to 10.0 using ONLY verified evidence from resume_context, jd_requirements, Q&A responses, and transcript. Cite concrete evidence snippets for every dimension.
+5. NEVER recommend automatic rejection. Provide objective observations, missing information, and helpful follow-up questions for the human recruiter.
+6. Output valid JSON only matching this exact structure:
 {
   "extracted_answers": {
     "notice_period": string | null,
@@ -687,6 +886,17 @@ STRICT ACCURACY RULES:
     "relevant_technical_experience": string,
     "missing_information": string[],
     "potential_follow_up_questions": string[]
+  },
+  "scorecard": {
+    "verdict_headline": string,
+    "dimensions": [
+      {
+        "key": "resume_match" | "qa_depth" | "technical_jd_fit" | "communication_clarity" | "logistics_readiness",
+        "score": number,
+        "rationale": string,
+        "evidence": string[]
+      }
+    ]
   }
 }`;
 
@@ -701,6 +911,16 @@ STRICT ACCURACY RULES:
     {
       job_title: candidateContext?.job_title || null,
       required_skills: candidateContext?.required_skills || [],
+      required_experience: candidateContext?.required_experience || null,
+      job_location: candidateContext?.job_location || null,
+      resume_context: {
+        total_experience_years: candidateContext?.total_experience_years ?? null,
+        current_role: candidateContext?.current_role || null,
+        current_company: candidateContext?.current_company || null,
+        technical_skills: candidateContext?.technical_skills || [],
+        projects: candidateContext?.projects || [],
+        resume_analysis_status: candidateContext?.resume_analysis_status || null,
+      },
       planned_questions: (questions || []).map((q) => q.question),
       final_agent_variables: vars,
       transcript: transcriptText,
@@ -717,7 +937,7 @@ STRICT ACCURACY RULES:
         { role: 'user', content: userPrompt },
       ],
       temperature: 0.1,
-      max_tokens: 2400,
+      max_tokens: 3000,
     });
 
     const raw = completion.choices?.[0]?.message?.content || '';
@@ -759,10 +979,22 @@ STRICT ACCURACY RULES:
       potential_follow_up_questions: toStringArray(ss.potential_follow_up_questions, 8),
     };
 
+    const deterministicBackup = buildDeterministicGroundedScorecard({
+      callStatus,
+      transcriptTurns,
+      extractedAnswers,
+      candidateContext,
+    });
+    const scorecard =
+      Array.isArray(parsed?.scorecard?.dimensions) && parsed.scorecard.dimensions.length > 0
+        ? normalizeScorecard(parsed.scorecard, deterministicBackup.dimensions, 'bedrock_mantle')
+        : deterministicBackup;
+
     return {
       extractedAnswers,
       screeningSummary: extractedAnswers.screening_summary,
       structuredSummary,
+      scorecard,
     };
   } catch (err) {
     console.warn('[AnswerExtractor] Bedrock extraction fallback:', err?.message);
@@ -778,6 +1010,12 @@ STRICT ACCURACY RULES:
         missing_information: [],
         potential_follow_up_questions: [],
       },
+      scorecard: buildDeterministicGroundedScorecard({
+        callStatus,
+        transcriptTurns,
+        extractedAnswers: fallback,
+        candidateContext,
+      }),
     };
   }
 }

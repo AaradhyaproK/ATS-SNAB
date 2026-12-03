@@ -161,12 +161,13 @@ export async function processCompletedOrUpdatedAttempt({
     screeningData.language ||
     null;
 
-  // 2. Extract structured answers & summary (never fabricates answers if not connected)
+  // 2. Extract structured answers, summary & 10-point scorecard (never fabricates answers if not connected)
   let extractedAnswers = screeningData.extracted_answers_json || null;
   let screeningSummary = screeningData.screening_summary || '';
   let structuredSummary = screeningData.structured_summary_json || null;
+  let scorecard = screeningData.scorecard_json || null;
 
-  if (!connected || transcriptTurns.length > 0 || !extractedAnswers) {
+  if (!connected || transcriptTurns.length > 0 || !extractedAnswers || !scorecard) {
     const extraction = await extractStructuredScreeningResult({
       callStatus,
       transcriptTurns,
@@ -178,6 +179,7 @@ export async function processCompletedOrUpdatedAttempt({
     extractedAnswers = extraction.extractedAnswers;
     screeningSummary = extraction.screeningSummary;
     structuredSummary = extraction.structuredSummary;
+    scorecard = extraction.scorecard || null;
   }
 
   // 3. Retrieve and privately store WAV recording ONLY if call was connected and interaction_id exists
@@ -278,6 +280,7 @@ export async function processCompletedOrUpdatedAttempt({
     extracted_answers_json: extractedAnswers || createEmptyExtractedAnswers(detectedLanguage),
     screening_summary: screeningSummary,
     structured_summary_json: structuredSummary,
+    scorecard_json: scorecard,
     recording_storage_key: recordingStorageKey,
     recording_status: recordingStatus,
     recording_duration_seconds: recordingDurationSeconds,
@@ -332,12 +335,18 @@ export async function syncScreeningWithSarvamIfNeeded(db, screeningDoc, forceSyn
     recStatus === 'processing' &&
     (forceSync || !data.recording_next_retry_at_ms || nowMs >= data.recording_next_retry_at_ms);
 
-  if (!needsCallSync && !needsRecordingRetry) {
+  const needsScorecardBackfill =
+    isConnectedCallStatus(status) &&
+    Array.isArray(data.transcript_json) &&
+    data.transcript_json.length > 0 &&
+    !data.scorecard_json;
+
+  if (!needsCallSync && !needsRecordingRetry && !needsScorecardBackfill) {
     return { id: screeningDoc.id, ...data };
   }
 
-  // Case A: We already have interaction_id and only need recording/transcript retry
-  if (needsRecordingRetry && !needsCallSync) {
+  // Case A: We already have interaction_id and only need recording retry or scorecard backfill
+  if ((needsRecordingRetry || needsScorecardBackfill) && !needsCallSync) {
     return await processCompletedOrUpdatedAttempt({
       db,
       screeningDocRef: screeningDoc.ref,
@@ -419,10 +428,11 @@ export async function syncScreeningWithSarvamIfNeeded(db, screeningDoc, forceSyn
         final_agent_variables:
           matchedInteraction?.final_agent_variables ||
           matchedInteraction?.agent_variables ||
+          matchedAttempt?.agent_variables ||
           null,
         interaction_transcript: matchedInteraction?.transcript || null,
       },
-      allowShortRecordingWait: false,
+      allowShortRecordingWait: Boolean(forceSync),
     });
   } catch (err) {
     console.warn('[ScreeningSync] Analytics sync warning:', err?.message);
