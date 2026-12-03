@@ -69,6 +69,7 @@ import { VoiceInterviewReport } from './pages/VoiceInterviewReport';
 import LiveVoiceInterview from './pages/LiveVoiceInterview';
 import RecruiterAiScreeningUsage from './pages/RecruiterAiScreeningUsage';
 import AiScreeningReportPage from './pages/AiScreeningReportPage';
+import CandidatePreScreenPage from './pages/CandidatePreScreenPage';
 import AssessmentResultReport from './pages/AssessmentResultReport';
 import { resolveJobOrInterviewDocument } from './services/jobResolutionService';
 import { doc, getDoc } from 'firebase/firestore';
@@ -388,6 +389,7 @@ const App: React.FC = () => {
             <Route path="voice/:jobId" element={<LiveVoiceInterview />} />
             <Route path="voice-report/:responseId" element={<VoiceInterviewReport />} />
             <Route path="interview-report/:responseId" element={<VoiceInterviewReport />} />
+            <Route path="pre-screen/:token" element={<CandidatePreScreenPage />} />
             <Route path="ai-screening-report/:shareToken" element={<AiScreeningReportPage sharedMode />} />
             <Route path="recruiter/ai-screening/:screeningId" element={<ProtectedRoute role="recruiter"><AiScreeningReportPage /></ProtectedRoute>} />
             <Route path="voice-report" element={<Navigate to="/candidate" replace />} />

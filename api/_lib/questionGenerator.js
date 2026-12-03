@@ -202,6 +202,21 @@ export function buildSanitizedScreeningContext(candidate = {}, job = {}) {
 
   const candidateFirstName = String(candidate.name || 'Candidate').trim().split(/\s+/)[0] || 'Candidate';
 
+  const knownExpectedCtc = String(
+    candidate.expectedCTC ||
+      candidate.expectedCtc ||
+      candidate.preScreenAnswers?.expected_ctc_lpa ||
+      ''
+  ).trim();
+  const knownCurrentCtc = String(
+    candidate.currentCTC ||
+      candidate.currentCtc ||
+      candidate.preScreenAnswers?.current_ctc_lpa ||
+      ''
+  ).trim();
+  const preScreenPassed =
+    String(candidate.preScreenStatus || '').toLowerCase() === 'passed';
+
   return {
     candidate_name: String(candidate.name || 'Candidate').trim(),
     candidate_first_name: candidateFirstName,
@@ -215,7 +230,10 @@ export function buildSanitizedScreeningContext(candidate = {}, job = {}) {
     projects,
     resume_summary: resumeSummary,
     current_location: String(candidate.currentCity || candidate.location || candidate.city || '').trim(),
-    known_notice_period: String(candidate.noticePeriod || '').trim(),
+    known_notice_period: String(candidate.noticePeriod || candidate.preScreenAnswers?.notice_period_label || '').trim(),
+    known_expected_ctc: knownExpectedCtc,
+    known_current_ctc: knownCurrentCtc,
+    prescreen_passed: preScreenPassed,
     resume_analysis_status: resumeAnalysisStatus,
     job_title: String(job.title || job.jobTitle || 'Open Role').trim(),
     company_name: String(job.companyName || job.company || 'our client').trim(),
@@ -228,7 +246,189 @@ export function buildSanitizedScreeningContext(candidate = {}, job = {}) {
   };
 }
 
-function buildDeterministicGroundedQuestions(ctx) {
+function normalizeMatchToken(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/\.js\b/g, 'js')
+    .replace(/[^a-z0-9+#\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseMinMaxExpYears(job = {}) {
+  const minRaw = job.minExperience ?? job.minExp ?? job.experience;
+  const maxRaw = job.maxExperience ?? job.maxExp;
+  let minExp = Number.isFinite(Number(minRaw)) ? Number(minRaw) : null;
+  let maxExp = Number.isFinite(Number(maxRaw)) ? Number(maxRaw) : null;
+
+  if (minExp === null && typeof job.experience === 'string') {
+    const nums = (job.experience.match(/\d+(?:\.\d+)?/g) || []).map(Number).filter(Number.isFinite);
+    if (nums.length === 1) minExp = nums[0];
+    else if (nums.length >= 2) {
+      minExp = Math.min(nums[0], nums[1]);
+      maxExp = Math.max(nums[0], nums[1]);
+    }
+  }
+  return { minExp, maxExp };
+}
+
+export function computeResumeJdMatchScore(candidate = {}, job = {}) {
+  const ctx = buildSanitizedScreeningContext(candidate, job);
+  const jobId = String(job.id || '').trim();
+
+  const haystackRaw = [
+    ctx.current_role,
+    ctx.current_company,
+    ctx.previous_companies.join(' '),
+    ctx.technical_skills.join(' '),
+    ctx.projects.map((p) => `${p.name} ${p.description}`).join(' '),
+    ctx.resume_summary,
+    typeof candidate.resumeText === 'string' ? candidate.resumeText.slice(0, 6000) : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const haystackNorm = ` ${normalizeMatchToken(haystackRaw)} `;
+  const haystackCompact = haystackNorm.replace(/\s+/g, '');
+
+  const requiredSkills = ctx.required_skills || [];
+  const matchedSkills = [];
+  const missingSkills = [];
+
+  for (const skill of requiredSkills) {
+    const token = normalizeMatchToken(skill);
+    if (!token) continue;
+    const compact = token.replace(/\s+/g, '');
+    const aliases = [token, compact];
+    if (token === 'react' || token === 'reactjs') aliases.push('react', 'reactjs');
+    if (token === 'node' || token === 'nodejs') aliases.push('node', 'nodejs');
+    if (token === 'next' || token === 'nextjs') aliases.push('next', 'nextjs');
+    if (token === 'typescript') aliases.push('typescript', 'ts');
+    if (token === 'javascript') aliases.push('javascript', 'js');
+
+    const matched = aliases.some(
+      (a) =>
+        a.length >= 2 &&
+        (haystackNorm.includes(` ${a} `) ||
+          (a.length >= 4 && haystackCompact.includes(a)))
+    );
+    if (matched) matchedSkills.push(skill);
+    else missingSkills.push(skill);
+  }
+
+  let skillScore = 0;
+  if (requiredSkills.length > 0) {
+    skillScore = Math.round((matchedSkills.length / requiredSkills.length) * 55);
+  } else {
+    const jdWords = normalizeMatchToken(`${ctx.job_title} ${ctx.job_description_excerpt}`)
+      .split(' ')
+      .filter((w) => w.length >= 4);
+    const uniqueJd = Array.from(new Set(jdWords)).slice(0, 12);
+    if (uniqueJd.length > 0 && haystackNorm.trim()) {
+      const hits = uniqueJd.filter((w) => haystackNorm.includes(` ${w} `)).length;
+      skillScore = Math.round((hits / uniqueJd.length) * 55);
+    }
+  }
+
+  // Title & responsibility keyword match (0..25 pts)
+  const titleWords = normalizeMatchToken(ctx.job_title)
+    .split(' ')
+    .filter((w) => w.length >= 3 && !['senior', 'junior', 'lead', 'engineer', 'developer', 'manager'].includes(w));
+  const fallbackTitleWords = titleWords.length > 0 ? titleWords : normalizeMatchToken(ctx.job_title).split(' ').filter((w) => w.length >= 3);
+  let roleScore = 0;
+  if (fallbackTitleWords.length > 0 && haystackNorm.trim()) {
+    const titleHits = fallbackTitleWords.filter((w) => haystackNorm.includes(` ${w} `)).length;
+    roleScore = Math.round((titleHits / fallbackTitleWords.length) * 25);
+  }
+
+  // Experience fit (0..20 pts)
+  const { minExp, maxExp } = parseMinMaxExpYears(job);
+  const candExp = ctx.total_experience_years;
+  let experienceScore = 0;
+  if (candExp !== null) {
+    if (minExp === null) {
+      experienceScore = candExp > 0 ? 18 : 12;
+    } else if (candExp >= minExp && (maxExp === null || candExp <= maxExp + 2)) {
+      experienceScore = 20;
+    } else if (candExp >= Math.max(0, minExp - 1)) {
+      experienceScore = 14;
+    } else if (candExp >= Math.max(0, minExp - 2)) {
+      experienceScore = 8;
+    } else {
+      experienceScore = 3;
+    }
+  }
+
+  const computedScore = Math.min(100, Math.max(0, skillScore + roleScore + experienceScore));
+
+  // Preserve an explicit persisted matchScore when it came from an application/match for this specific job
+  const appliedIds = Array.isArray(candidate.appliedJobs) ? candidate.appliedJobs.map(String) : [];
+  const candidateForThisJob =
+    !jobId ||
+    String(candidate.jobId || candidate.interviewId || '').trim() === jobId ||
+    appliedIds.includes(jobId);
+  const storedScoreNum = Number(candidate.matchScore);
+  const hasStoredScoreForJob =
+    candidateForThisJob &&
+    Number.isFinite(storedScoreNum) &&
+    storedScoreNum >= 0 &&
+    storedScoreNum <= 100 &&
+    candidate.matchScore !== '' &&
+    candidate.matchScore !== null &&
+    candidate.matchScore !== undefined;
+
+  const overallScore = hasStoredScoreForJob
+    ? Math.max(computedScore, Math.round(storedScoreNum))
+    : computedScore;
+
+  return {
+    overallScore,
+    computedScore,
+    storedScoreUsed: hasStoredScoreForJob,
+    matchedSkills,
+    missingSkills,
+    skillScore,
+    roleScore,
+    experienceScore,
+    resumeAnalysisStatus: ctx.resume_analysis_status,
+  };
+}
+
+function getQuestionCountBudget(maxDurationSeconds = 300, skipLogistics = false) {
+  const dur = Number(maxDurationSeconds) || 300;
+  if (dur <= 180) {
+    return {
+      maxQuestions: skipLogistics ? 3 : 4,
+      minAccept: 3,
+      targetMinutes: 3,
+      jobSkillCount: 2,
+      expCount: 1,
+    };
+  }
+  if (dur <= 300) {
+    return {
+      maxQuestions: skipLogistics ? 5 : 6,
+      minAccept: skipLogistics ? 4 : 5,
+      targetMinutes: 5,
+      jobSkillCount: 2,
+      expCount: 1,
+    };
+  }
+  return {
+    maxQuestions: 7,
+    minAccept: 5,
+    targetMinutes: Math.max(6, Math.round(dur / 60)),
+    jobSkillCount: 3,
+    expCount: 2,
+  };
+}
+
+function buildDeterministicGroundedQuestions(ctx, options = {}) {
+  const maxDurationSeconds = Number(options.maxDurationSeconds) || 300;
+  const skipLogistics = Boolean(
+    options.skipLogistics ||
+      (ctx.prescreen_passed && ctx.known_notice_period && ctx.known_expected_ctc)
+  );
+  const budget = getQuestionCountBudget(maxDurationSeconds, skipLogistics);
   const questions = [];
   const role = ctx.job_title || 'this role';
   const companyRef = ctx.current_company || ctx.previous_companies[0] || '';
@@ -237,130 +437,127 @@ function buildDeterministicGroundedQuestions(ctx) {
   );
   const focusSkills = (sharedSkills.length > 0 ? sharedSkills : ctx.required_skills).slice(0, 4);
 
-  // 1-2. Experience-specific questions strictly grounded in actual profile/resume
+  // 1. Experience-specific question(s) strictly grounded in actual profile/resume
   if (companyRef) {
+    const projectSuffix =
+      budget.expCount === 1 && ctx.projects.length > 0
+        ? `, including "${ctx.projects[0].name}"`
+        : '';
     questions.push({
       id: 'q_exp_1',
       category: 'experience',
-      question: `Could you describe your key responsibilities and day-to-day contributions at ${companyRef}?`,
+      question: `Briefly, what were your main contributions at ${companyRef}${projectSuffix} for ${role}?`,
       grounded_in: `company:${companyRef}`,
     });
   } else if (ctx.total_experience_years !== null && ctx.total_experience_years > 0) {
     questions.push({
       id: 'q_exp_1',
       category: 'experience',
-      question: `You have around ${ctx.total_experience_years} years of experience. Could you walk me through your most recent role and core responsibilities?`,
+      question: `With ${ctx.total_experience_years} years of experience, what core work did you handle recently?`,
       grounded_in: `experience:${ctx.total_experience_years}y`,
     });
   } else {
     questions.push({
       id: 'q_exp_1',
       category: 'experience',
-      question: `Could you briefly introduce your work background or training relevant to the ${role} role?`,
+      question: `Briefly introduce your background or hands-on experience relevant to ${role}.`,
       grounded_in: 'jd_fallback_missing_resume',
     });
   }
 
-  if (ctx.projects.length > 0) {
-    const p = ctx.projects[0];
-    questions.push({
-      id: 'q_exp_2',
-      category: 'experience',
-      question: `Tell me about your project "${p.name}". What specific challenges did you solve and what was your direct contribution?`,
-      grounded_in: `project:${p.name}`,
-    });
-  } else if (ctx.experience_entries.length > 0 && ctx.experience_entries[0].highlights.length > 0) {
-    questions.push({
-      id: 'q_exp_2',
-      category: 'experience',
-      question: `What was the most challenging technical or operational problem you solved in your recent role${ctx.experience_entries[0].company ? ` at ${ctx.experience_entries[0].company}` : ''}?`,
-      grounded_in: `experience_entry:${ctx.experience_entries[0].title}`,
-    });
-  } else {
-    questions.push({
-      id: 'q_exp_2',
-      category: 'experience',
-      question: `What practical project or hands-on assignment best demonstrates your readiness for ${role}?`,
-      grounded_in: 'jd_role_readiness',
-    });
+  if (budget.expCount >= 2) {
+    if (ctx.projects.length > 0) {
+      const p = ctx.projects[0];
+      questions.push({
+        id: 'q_exp_2',
+        category: 'experience',
+        question: `On project "${p.name}", what key challenge did you solve and what was your direct role?`,
+        grounded_in: `project:${p.name}`,
+      });
+    } else if (ctx.experience_entries.length > 0 && ctx.experience_entries[0].highlights.length > 0) {
+      questions.push({
+        id: 'q_exp_2',
+        category: 'experience',
+        question: `What was the toughest technical problem you solved recently${ctx.experience_entries[0].company ? ` at ${ctx.experience_entries[0].company}` : ''}?`,
+        grounded_in: `experience_entry:${ctx.experience_entries[0].title}`,
+      });
+    } else {
+      questions.push({
+        id: 'q_exp_2',
+        category: 'experience',
+        question: `Which hands-on project best proves your readiness for ${role}?`,
+        grounded_in: 'jd_role_readiness',
+      });
+    }
   }
 
-  // 3-5. Job-specific skill & responsibility questions (3-5 questions)
+  // 2. Concise Job-specific skill questions
   if (focusSkills.length > 0) {
-    focusSkills.slice(0, 3).forEach((skill, idx) => {
+    focusSkills.slice(0, budget.jobSkillCount).forEach((skill, idx) => {
       questions.push({
         id: `q_job_${idx + 1}`,
         category: 'job_specific',
-        question: `How have you applied ${skill} in real production work or projects, and what best practices do you follow?`,
+        question: `How have you used ${skill} in production work, and what best practices do you follow?`,
         grounded_in: `skill:${skill}`,
       });
     });
   } else {
-    questions.push(
-      {
-        id: 'q_job_1',
-        category: 'job_specific',
-        question: `What specific skills and tools do you use most confidently that align with our ${role} requirements?`,
-        grounded_in: `job_title:${role}`,
-      },
-      {
+    questions.push({
+      id: 'q_job_1',
+      category: 'job_specific',
+      question: `Which tools and core skills make you strongest for our ${role} opening?`,
+      grounded_in: `job_title:${role}`,
+    });
+    if (budget.jobSkillCount >= 2) {
+      questions.push({
         id: 'q_job_2',
         category: 'job_specific',
-        question: `How do you handle debugging, edge cases, or unexpected failures in your day-to-day work?`,
+        question: `Can you share a real issue or bug you resolved and how you verified the fix?`,
         grounded_in: `job_title:${role}`,
-      },
-      {
-        id: 'q_job_3',
-        category: 'job_specific',
-        question: `Can you share an example where you improved quality, speed, or reliability in a project?`,
-        grounded_in: `job_title:${role}`,
+      });
+    }
+  }
+
+  // 3. Logistics questions (skipped automatically if already confirmed in WhatsApp Pre-Screen!)
+  if (!skipLogistics) {
+    if (maxDurationSeconds <= 180) {
+      questions.push({
+        id: 'q_notice',
+        category: 'notice_period',
+        question: ctx.salary_relevant
+          ? `What is your notice period, current city, and expected CTC for this ${role} role?`
+          : `What is your current city, notice period, and joining availability?`,
+        grounded_in: 'standard_screening_logistics',
+      });
+    } else {
+      questions.push({
+        id: 'q_notice',
+        category: 'notice_period',
+        question: 'What is your current notice period and earliest joining date?',
+        grounded_in: 'standard_screening_logistics',
+      });
+
+      questions.push({
+        id: 'q_location',
+        category: 'current_location',
+        question: ctx.job_location
+          ? `What is your current city, and are you comfortable working in ${ctx.job_location}?`
+          : 'What is your current city and work location preference?',
+        grounded_in: ctx.job_location ? `job_location:${ctx.job_location}` : 'standard_screening_logistics',
+      });
+
+      if (ctx.salary_relevant) {
+        questions.push({
+          id: 'q_salary',
+          category: 'salary_expectation',
+          question: 'What are your current and expected CTC expectations?',
+          grounded_in: 'standard_screening_compensation',
+        });
       }
-    );
+    }
   }
 
-  if (ctx.job_responsibilities.length > 0) {
-    questions.push({
-      id: 'q_job_resp',
-      category: 'job_specific',
-      question: `This role involves ${ctx.job_responsibilities[0].replace(/\.$/, '')}. How does your background prepare you for that?`,
-      grounded_in: 'jd_responsibility',
-    });
-  }
-
-  // Logistics & Availability questions
-  questions.push({
-    id: 'q_notice',
-    category: 'notice_period',
-    question: 'What is your current notice period, and how soon could you join if selected?',
-    grounded_in: 'standard_screening_logistics',
-  });
-
-  questions.push({
-    id: 'q_location',
-    category: 'current_location',
-    question: ctx.job_location
-      ? `What is your current city/location, and are you comfortable working from or relocating to ${ctx.job_location}?`
-      : 'What is your current city and work location preference?',
-    grounded_in: ctx.job_location ? `job_location:${ctx.job_location}` : 'standard_screening_logistics',
-  });
-
-  if (ctx.salary_relevant) {
-    questions.push({
-      id: 'q_salary',
-      category: 'salary_expectation',
-      question: 'What are your current and expected compensation (CTC) expectations for this role?',
-      grounded_in: 'standard_screening_compensation',
-    });
-  }
-
-  questions.push({
-    id: 'q_interest',
-    category: 'interest_availability',
-    question: `Are you actively looking for a change right now, and what interests you most about this ${role} opportunity?`,
-    grounded_in: 'standard_screening_availability',
-  });
-
-  return questions;
+  return questions.slice(0, budget.maxQuestions);
 }
 
 function safeParseJsonObject(rawText) {
@@ -382,32 +579,45 @@ function safeParseJsonObject(rawText) {
   }
 }
 
-export async function generatePersonalizedScreeningQuestions(candidate, job, preferredLanguage = 'English') {
+export async function generatePersonalizedScreeningQuestions(
+  candidate,
+  job,
+  preferredLanguage = 'English',
+  options = {}
+) {
   const ctx = buildSanitizedScreeningContext(candidate, job);
+  const maxDurationSeconds = Number(options.maxDurationSeconds) || 300;
+  const skipLogistics = Boolean(
+    options.preScreenPassed ||
+      (ctx.prescreen_passed && ctx.known_notice_period && ctx.known_expected_ctc)
+  );
+  const budget = getQuestionCountBudget(maxDurationSeconds, skipLogistics);
   const clientBundle = getBedrockServerClient();
 
   if (!clientBundle) {
     return {
       context: ctx,
-      questions: buildDeterministicGroundedQuestions(ctx),
+      questions: buildDeterministicGroundedQuestions(ctx, { maxDurationSeconds, skipLogistics }),
       generator: 'deterministic_grounded',
     };
   }
 
-  const systemInstruction = `You are a senior technical recruiter creating grounded phone-screening questions for InterviewXpert.
+  const logisticsLine = skipLogistics
+    ? '- DO NOT ask notice_period, current_location, or salary_expectation questions because the candidate already submitted them via pre-screening.'
+    : budget.targetMinutes <= 3
+      ? `- 1 concise combined logistics question covering notice period${ctx.salary_relevant ? ', expected CTC,' : ''} and city`
+      : `- 1 notice_period question, 1 current_location question${ctx.salary_relevant ? ', 1 salary_expectation question' : ''}`;
+
+  const systemInstruction = `You are a senior technical recruiter creating ultra-concise grounded phone-screening questions for InterviewXpert.
 CRITICAL GROUNDING RULES:
-1. NEVER invent companies, projects, skills, years of experience, or tools that are not explicitly present in the provided Candidate Context or Job Description.
-2. If candidate resume details are sparse or missing, ask open discovery questions about their background and role requirements without fabricating prior employers or projects.
-3. Generate concise, natural spoken-phone questions (one clear question per item, conversational tone, easy to ask over a phone call).
-4. Include:
-   - 3 to 5 job_specific questions grounded in JD skills/responsibilities and matching candidate skills/projects
-   - 2 to 3 experience questions grounded in candidate's actual previous companies, role, or projects (or open discovery if missing)
-   - 1 notice_period question
-   - 1 current_location question
-   - ${ctx.salary_relevant ? '1 salary_expectation question' : '0 salary questions (not relevant)'}
-   - 1 interest_availability question
-5. Keep questions in English (the Sarvam voice agent dynamically adapts/translates into ${preferredLanguage} or candidate-chosen language on the call).
-6. Output valid JSON only matching:
+1. NEVER invent companies, projects, skills, years of experience, or tools not explicitly present in Candidate Context or Job Description.
+2. Keep EVERY question short and natural for phone TTS (under 18 words per question) so the entire interview finishes strictly within ${budget.targetMinutes} minutes.
+3. Generate EXACTLY ${budget.maxQuestions} total questions prioritizing:
+   - ${budget.jobSkillCount} core job_specific skill/project questions grounded in JD & candidate skills
+   - ${budget.expCount} experience question(s) grounded in candidate's actual previous companies/projects (or open discovery if missing)
+   ${logisticsLine}
+4. Keep questions in English (the Sarvam voice agent dynamically adapts into ${preferredLanguage} or candidate-chosen language).
+5. Output valid JSON only matching:
 {
   "questions": [
     {
@@ -486,9 +696,9 @@ CRITICAL GROUNDING RULES:
         };
       })
       .filter(Boolean)
-      .slice(0, 12);
+      .slice(0, budget.maxQuestions);
 
-    if (normalized.length >= 6) {
+    if (normalized.length >= budget.minAccept) {
       return {
         context: ctx,
         questions: normalized,
@@ -501,7 +711,7 @@ CRITICAL GROUNDING RULES:
 
   return {
     context: ctx,
-    questions: buildDeterministicGroundedQuestions(ctx),
+    questions: buildDeterministicGroundedQuestions(ctx, { maxDurationSeconds, skipLogistics }),
     generator: 'deterministic_grounded',
   };
 }
@@ -513,9 +723,16 @@ export function buildSarvamAgentVariables({
   preferredLanguage,
   maxDurationSeconds,
 }) {
+  const safeMaxDuration = Math.min(900, Math.max(120, Number(maxDurationSeconds) || 180));
+  const targetMinutes = Math.max(1, Math.round(safeMaxDuration / 60));
+  const softWrapUpSeconds = Math.max(90, safeMaxDuration - 35);
   const formattedQuestions = (questions || [])
     .map((q, idx) => `${idx + 1}. [${q.category}] ${q.question}`)
     .join('\n');
+  const strictLimitBanner = `[STRICT ${targetMinutes}-MINUTE BUDGET (${safeMaxDuration}s MAX): Ask only these ${
+    (questions || []).length
+  } short questions concisely (no unnecessary follow-ups). Wrap up by ${softWrapUpSeconds}s elapsed (Call Length) and call end_call BEFORE ${safeMaxDuration}s.]`;
+  const strictTimeLimitPrompt = `STRICT CALL TIME LIMIT: Finish the entire screening interview, say one brief thank-you sentence, and call the end_call tool BEFORE ${safeMaxDuration} seconds (${targetMinutes} minutes) elapse. If Call Length reaches ${softWrapUpSeconds} seconds, stop asking new questions immediately, thank the candidate briefly, and invoke end_call. Keep every spoken turn crisp and under 18 words.`;
 
   const candidateDisplayName = ctx.candidate_first_name || ctx.candidate_name || 'Candidate';
   const summaryFallback =
@@ -523,6 +740,9 @@ export function buildSarvamAgentVariables({
     (ctx.technical_skills?.length
       ? `${ctx.total_experience_years !== null ? `${ctx.total_experience_years}y exp; ` : ''}Skills: ${ctx.technical_skills.slice(0, 8).join(', ')}`
       : 'Not specified');
+  const preScreenNote = ctx.prescreen_passed
+    ? `Already collected via WhatsApp Pre-Screen (DO NOT re-ask): Notice=${ctx.known_notice_period || 'N/A'}, City=${ctx.current_location || 'N/A'}, ExpectedCTC=${ctx.known_expected_ctc || 'N/A'} LPA.`
+    : '';
 
   return {
     screening_id: String(screeningId),
@@ -552,9 +772,14 @@ export function buildSarvamAgentVariables({
     ask_language_first: 'true',
     preferred_voice_gender: 'female',
     language_check_prompt:
-      'Before starting the interview questions, ask politely: "Which language are you most comfortable speaking for this interview — English, Hindi, or Marathi?" Then switch to that language using a natural female voice for the entire screening.',
-    max_duration_seconds: String(maxDurationSeconds || 420),
-    screening_questions: formattedQuestions,
+      `Keep total call strictly within ${targetMinutes} minutes (${safeMaxDuration}s max) and trigger end_call before ${safeMaxDuration}s. Before questions, ask briefly in a natural female voice: "Which language are you comfortable with — English, Hindi, or Marathi?" and continue in that language.`,
+    max_duration_seconds: String(safeMaxDuration),
+    target_duration_minutes: String(targetMinutes),
+    soft_wrap_up_seconds: String(softWrapUpSeconds),
+    question_count: String((questions || []).length),
+    strict_time_limit_prompt: strictTimeLimitPrompt,
+    ...(preScreenNote ? { prescreen_summary: preScreenNote } : {}),
+    screening_questions: `${strictLimitBanner}\n${formattedQuestions}`.trim(),
   };
 }
 

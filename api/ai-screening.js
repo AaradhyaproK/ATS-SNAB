@@ -20,12 +20,18 @@ import {
 } from './_lib/s3PrivateStorage.js';
 import {
   buildSanitizedScreeningContext,
+  computeResumeJdMatchScore,
   generatePersonalizedScreeningQuestions,
   buildSarvamAgentVariables,
   createEmptyExtractedAnswers,
 } from './_lib/questionGenerator.js';
 import {
   getScreeningPolicyConfig,
+  getTeamScreeningSettings,
+  resolveCandidatePreScreen,
+  evaluatePreScreenDisqualifiers,
+  parseSalaryBudgetInrLpa,
+  parseNoticeDays,
   getDateKeys,
   resolveCandidateRecord,
   resolveJobRecord,
@@ -107,8 +113,13 @@ function parseRoute(req) {
   if (pathname === '/api/ai-screening/webhook') return { route: 'webhook', id: '' };
   if (pathname === '/api/ai-screening/usage') return { route: 'usage', id: '' };
   if (pathname === '/api/ai-screening/consent') return { route: 'consent', id: '' };
+  if (pathname === '/api/ai-screening/settings') return { route: 'settings', id: '' };
+  if (pathname === '/api/ai-screening/prescreen/create') return { route: 'prescreen-create', id: '' };
 
-  let m = pathname.match(/^\/api\/ai-screening\/public\/([^/]+)\/recording$/);
+  let m = pathname.match(/^\/api\/ai-screening\/public\/prescreen\/([^/]+)$/);
+  if (m) return { route: 'public-prescreen', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/public\/([^/]+)\/recording$/);
   if (m) return { route: 'public-recording', id: decodeURIComponent(m[1]) };
 
   m = pathname.match(/^\/api\/ai-screening\/public\/([^/]+)$/);
@@ -316,6 +327,8 @@ async function handleStart(req, res) {
   const candidateEmailHint = String(body.candidateEmail || '').trim().toLowerCase();
   const dryRun = Boolean(body.dryRun || body.preview);
   const confirmed = Boolean(body.confirmed);
+  const bypassMatchGate = Boolean(body.bypassMatchGate);
+  const bypassPreScreenGate = Boolean(body.bypassPreScreenGate);
   const { label: normalizedLanguage } = normalizeSarvamLanguage(body.language || body.preferredLanguage);
 
   if (!candidateId || !jobId) {
@@ -341,9 +354,36 @@ async function handleStart(req, res) {
   // Dry run / Confirmation preview
   if (dryRun) {
     const policy = getScreeningPolicyConfig();
-    const consent = await resolveConsentStatus(db, candidate, candidateId);
+    const [consent, teamSettings, preScreen] = await Promise.all([
+      resolveConsentStatus(db, candidate, candidateId),
+      getTeamScreeningSettings(db, actor.teamId),
+      resolveCandidatePreScreen(db, candidate, candidateId, jobId),
+    ]);
     const sarvamCfg = getSarvamConfig();
-    const generated = await generatePersonalizedScreeningQuestions(candidate, job, normalizedLanguage);
+    const resolvedMaxDuration = Math.min(
+      policy.maxDurationSeconds,
+      Math.max(
+        120,
+        Number(body.maxDurationSeconds) || teamSettings.default_max_duration_seconds || policy.defaultMaxDurationSeconds
+      )
+    );
+    const enrichedCandidate =
+      preScreen?.answers && !candidate?.preScreenAnswers
+        ? {
+            ...candidate,
+            preScreenStatus: preScreen.status,
+            preScreenAnswers: preScreen.answers,
+            currentCTC: candidate.currentCTC || preScreen.answers.current_ctc_lpa,
+            expectedCTC: candidate.expectedCTC || preScreen.answers.expected_ctc_lpa,
+            noticePeriod: candidate.noticePeriod || preScreen.answers.notice_period_label,
+            currentCity: candidate.currentCity || preScreen.answers.current_location,
+          }
+        : candidate;
+    const matchEval = computeResumeJdMatchScore(enrichedCandidate, job);
+    const generated = await generatePersonalizedScreeningQuestions(enrichedCandidate, job, normalizedLanguage, {
+      maxDurationSeconds: resolvedMaxDuration,
+      preScreenPassed: preScreen?.status === 'passed',
+    });
 
     let eligible = true;
     const blockingReasons = [];
@@ -351,11 +391,13 @@ async function handleStart(req, res) {
       await validateCallEligibility({
         db,
         actor,
-        candidate,
+        candidate: enrichedCandidate,
         candidateId,
         job,
         jobId,
-        requestedMaxDuration: body.maxDurationSeconds,
+        requestedMaxDuration: resolvedMaxDuration,
+        bypassMatchGate,
+        bypassPreScreenGate,
       });
     } catch (eligErr) {
       eligible = false;
@@ -378,6 +420,10 @@ async function handleStart(req, res) {
       sarvamConfigured: sarvamCfg.configured,
       missingSarvamKeys: sarvamCfg.missingKeys,
       consent,
+      matchScore: matchEval.overallScore,
+      matchDetails: matchEval,
+      preScreen,
+      teamSettings,
       candidateSummary: {
         id: candidate.id,
         name: generated.context.candidate_name,
@@ -395,10 +441,7 @@ async function handleStart(req, res) {
         requiredSkills: generated.context.required_skills,
       },
       language: normalizedLanguage,
-      maxDurationSeconds: Math.min(
-        policy.maxDurationSeconds,
-        Math.max(120, Number(body.maxDurationSeconds) || policy.maxDurationSeconds)
-      ),
+      maxDurationSeconds: resolvedMaxDuration,
       questions: generated.questions,
       questionGenerator: generated.generator,
     });
@@ -416,6 +459,8 @@ async function handleStart(req, res) {
     job,
     jobId,
     requestedMaxDuration: body.maxDurationSeconds,
+    bypassMatchGate,
+    bypassPreScreenGate,
   });
 
   // Acquire short-lived atomic lock to stop rapid double-clicks / duplicate billing
@@ -447,7 +492,8 @@ async function handleStart(req, res) {
   const screeningRef = db.collection('ai_screenings').doc(screeningId);
 
   try {
-    const ctx = buildSanitizedScreeningContext(candidate, job);
+    const activeCandidate = eligibility.enrichedCandidate || candidate;
+    const ctx = buildSanitizedScreeningContext(activeCandidate, job);
     let questions = Array.isArray(body.questions)
       ? body.questions
           .map((q, idx) => {
@@ -465,7 +511,10 @@ async function handleStart(req, res) {
       : [];
 
     if (questions.length === 0) {
-      const generated = await generatePersonalizedScreeningQuestions(candidate, job, normalizedLanguage);
+      const generated = await generatePersonalizedScreeningQuestions(activeCandidate, job, normalizedLanguage, {
+        maxDurationSeconds: eligibility.maxDurationSeconds,
+        preScreenPassed: eligibility.preScreen?.status === 'passed',
+      });
       questions = generated.questions;
     }
 
@@ -481,6 +530,7 @@ async function handleStart(req, res) {
       candidatePhone: eligibility.e164Phone,
       agentVariables,
       webhookUrl: resolveWebhookPublicUrl(req),
+      maxDurationSeconds: eligibility.maxDurationSeconds,
       metadata: {
         screening_id: screeningId,
         candidate_id: candidateId,
@@ -531,6 +581,8 @@ async function handleStart(req, res) {
       recording_next_retry_at_ms: null,
       consent_status: eligibility.consent.status,
       consent_record_id: eligibility.consent.consentRecordId,
+      match_score: eligibility.matchEval?.overallScore ?? null,
+      prescreen_status: eligibility.preScreen?.status || null,
       recruiter_decision: null,
       recruiter_notes: '',
       reviewed_by: null,
@@ -654,7 +706,7 @@ async function handleOnStart(req, res) {
     ctx: data.sanitized_context_json || {},
     questions: data.questions_json || [],
     preferredLanguage: data.language || 'English',
-    maxDurationSeconds: data.max_duration_seconds || 420,
+    maxDurationSeconds: data.max_duration_seconds || 180,
   });
 
   return res.status(200).json({
@@ -1345,6 +1397,361 @@ async function handleConsentUpdate(req, res) {
   });
 }
 
+function resolvePublicOrigin(req) {
+  const explicit = String(process.env.SITE_URL || process.env.PUBLIC_APP_URL || '').trim().replace(/\/$/, '');
+  if (explicit && /^https?:\/\//i.test(explicit)) return explicit;
+  const host = String(req.headers?.['x-forwarded-host'] || req.headers?.host || '').trim();
+  const proto = String(req.headers?.['x-forwarded-proto'] || '').trim() || (/localhost|127\.0\.0\.1/i.test(host) ? 'http' : 'https');
+  if (host) return `${proto}://${host}`;
+  return 'https://www.interviewxpert.in';
+}
+
+async function handleSettingsUpdate(req, res) {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+
+  if (req.method === 'GET') {
+    const settings = await getTeamScreeningSettings(db, actor.teamId);
+    return res.status(200).json({ success: true, settings });
+  }
+
+  const { body } = await readRequestBody(req);
+  const policy = getScreeningPolicyConfig();
+  const prev = await getTeamScreeningSettings(db, actor.teamId);
+
+  const minScoreRaw = body.min_match_score ?? body.minMatchScore;
+  const parsedMinScore =
+    minScoreRaw !== undefined && minScoreRaw !== null && Number.isFinite(Number(minScoreRaw))
+      ? Math.min(100, Math.max(0, Math.round(Number(minScoreRaw))))
+      : prev.min_match_score;
+
+  const durRaw = body.default_max_duration_seconds ?? body.defaultMaxDurationSeconds;
+  const parsedDuration =
+    durRaw !== undefined && durRaw !== null && Number.isFinite(Number(durRaw))
+      ? Math.min(policy.maxDurationSeconds, Math.max(120, Math.round(Number(durRaw))))
+      : prev.default_max_duration_seconds;
+
+  const reqPreScreen =
+    body.require_prescreen_before_call !== undefined
+      ? Boolean(body.require_prescreen_before_call)
+      : body.requirePreScreenBeforeCall !== undefined
+        ? Boolean(body.requirePreScreenBeforeCall)
+        : prev.require_prescreen_before_call;
+
+  const settingsPayload = {
+    team_id: actor.teamId,
+    min_match_score: parsedMinScore,
+    require_prescreen_before_call: reqPreScreen,
+    default_max_duration_seconds: parsedDuration,
+    updated_by: actor.uid,
+    updated_by_name: actor.name,
+    updated_at: getServerTimestamp(),
+    updated_at_ms: Date.now(),
+  };
+
+  await db.collection('ai_screening_settings').doc(actor.teamId).set(settingsPayload, { merge: true });
+
+  return res.status(200).json({
+    success: true,
+    settings: {
+      min_match_score: parsedMinScore,
+      require_prescreen_before_call: reqPreScreen,
+      default_max_duration_seconds: parsedDuration,
+    },
+  });
+}
+
+async function handleCreatePreScreen(req, res) {
+  if (req.method !== 'POST') {
+    throw new HttpError(405, 'Method Not Allowed. Use POST.');
+  }
+
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const { body } = await readRequestBody(req);
+
+  const candidateId = String(body.candidateId || '').trim();
+  const jobId = String(body.jobId || '').trim();
+  const candidateEmailHint = String(body.candidateEmail || '').trim().toLowerCase();
+
+  if (!candidateId || !jobId) {
+    throw new HttpError(400, 'candidateId and jobId are required.', 'MISSING_PARAMS');
+  }
+
+  const [candidate, job] = await Promise.all([
+    resolveCandidateRecord(db, candidateId, candidateEmailHint),
+    resolveJobRecord(db, jobId),
+  ]);
+
+  if (!candidate) {
+    throw new HttpError(404, 'Candidate record could not be found.', 'CANDIDATE_NOT_FOUND');
+  }
+  if (!job) {
+    throw new HttpError(404, 'Job description record could not be found.', 'JOB_NOT_FOUND');
+  }
+  if (!canRecruiterAccessCandidateAndJob(actor, candidate, job)) {
+    throw new HttpError(403, 'You do not have permission to pre-screen this candidate for this job.', 'FORBIDDEN');
+  }
+
+  const existing = await resolveCandidatePreScreen(db, candidate, candidateId, jobId);
+  const forceNew = Boolean(body.forceNew);
+  const customBudgetMaxLpa =
+    body.maxBudgetLpa !== undefined && body.maxBudgetLpa !== '' && Number(body.maxBudgetLpa) > 0
+      ? Number(body.maxBudgetLpa)
+      : parseSalaryBudgetInrLpa(job?.maxSalary ?? job?.budgetMaxLpa ?? job?.salaryRange ?? job?.salary);
+  const customMaxNoticeDays =
+    body.maxNoticeDays !== undefined && body.maxNoticeDays !== '' && Number(body.maxNoticeDays) >= 0
+      ? Math.round(Number(body.maxNoticeDays))
+      : parseNoticeDays(job?.maxNoticeDays ?? job?.maxNoticePeriod ?? job?.noticePeriod);
+
+  const origin = resolvePublicOrigin(req);
+  const ctx = buildSanitizedScreeningContext(candidate, job);
+  const matchEval = computeResumeJdMatchScore(candidate, job);
+
+  let token = existing?.token && existing.status === 'sent' && !forceNew ? existing.token : '';
+  if (!token) {
+    token = crypto.randomBytes(12).toString('hex');
+  }
+
+  const shareUrl = `${origin}/pre-screen/${encodeURIComponent(token)}`;
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+
+  const docData = {
+    token,
+    candidate_id: candidate.id,
+    candidate_collection: candidate.collection || 'resumeDumpCandidates',
+    candidate_name: ctx.candidate_name,
+    candidate_first_name: ctx.candidate_first_name,
+    candidate_phone: candidate.phone || candidate.phoneNumber || candidate.candidatePhone || '',
+    candidate_email: String(candidate.email || candidateEmailHint || '').toLowerCase(),
+    job_id: job.id,
+    job_title: ctx.job_title,
+    company_name: ctx.company_name,
+    job_location: ctx.job_location || '',
+    work_mode: String(job.workMode || job.workType || job.locationType || ''),
+    budget_max_lpa: customBudgetMaxLpa || null,
+    max_notice_days: customMaxNoticeDays ?? null,
+    match_score: matchEval.overallScore,
+    recruiter_id: actor.uid,
+    recruiter_name: actor.name,
+    team_id: actor.teamId,
+    status: existing?.token === token ? existing.status : 'sent',
+    created_at: getServerTimestamp(),
+    created_at_ms: nowMs,
+    updated_at: getServerTimestamp(),
+    updated_at_ms: nowMs,
+  };
+
+  await db.collection('ai_prescreens').doc(token).set(docData, { merge: true });
+
+  if (
+    candidate.collection &&
+    ['resumeDumpCandidates', 'resumeDump', 'candidateApplications', 'jobApplications'].includes(candidate.collection)
+  ) {
+    const updateStatus = existing?.token === token ? existing.status : 'sent';
+    await db
+      .collection(candidate.collection)
+      .doc(candidate.id)
+      .set(
+        {
+          preScreenStatus: updateStatus,
+          preScreenToken: token,
+          preScreenJobId: job.id,
+          preScreenSentAt: nowIso,
+        },
+        { merge: true }
+      )
+      .catch(() => {});
+  }
+
+  const whatsappMessageText =
+    `Hi ${ctx.candidate_first_name}, thanks for applying for *${ctx.job_title}* at *${ctx.company_name}*!\n\n` +
+    `Before we schedule your short AI voice screening call, please take 20 seconds to confirm your notice period, current/expected CTC, and location here:\n${shareUrl}\n\n` +
+    `This helps us fast-track your application right away.`;
+
+  return res.status(200).json({
+    success: true,
+    token,
+    shareUrl,
+    whatsappMessageText,
+    matchScore: matchEval.overallScore,
+    budgetMaxLpa: customBudgetMaxLpa || null,
+    maxNoticeDays: customMaxNoticeDays ?? null,
+    preScreen: {
+      token,
+      status: docData.status,
+      answers: existing?.answers || null,
+      disqualification_reasons: existing?.disqualification_reasons || [],
+    },
+  });
+}
+
+async function handlePublicGetPreScreen(req, res, token) {
+  if (req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken || cleanToken.length < 10) {
+    throw new HttpError(404, 'Pre-screening link is invalid or expired.', 'NOT_FOUND');
+  }
+
+  const db = getAdminDb();
+  const snap = await db.collection('ai_prescreens').doc(cleanToken).get();
+  if (!snap.exists) {
+    throw new HttpError(404, 'Pre-screening link not found.', 'NOT_FOUND');
+  }
+
+  const data = snap.data() || {};
+  return res.status(200).json({
+    success: true,
+    prescreen: {
+      token: cleanToken,
+      candidate_first_name: data.candidate_first_name || 'Candidate',
+      job_title: data.job_title || 'Open Position',
+      company_name: data.company_name || 'Hiring Team',
+      job_location: data.job_location || '',
+      work_mode: data.work_mode || '',
+      status: data.status || 'sent',
+      already_submitted: data.status === 'passed' || data.status === 'disqualified',
+      answers: data.answers || null,
+    },
+  });
+}
+
+async function handlePublicSubmitPreScreen(req, res, token) {
+  if (req.method !== 'POST') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken || cleanToken.length < 10) {
+    throw new HttpError(404, 'Pre-screening link is invalid.', 'NOT_FOUND');
+  }
+
+  const db = getAdminDb();
+  const snap = await db.collection('ai_prescreens').doc(cleanToken).get();
+  if (!snap.exists) {
+    throw new HttpError(404, 'Pre-screening link not found.', 'NOT_FOUND');
+  }
+
+  const data = snap.data() || {};
+  const { body } = await readRequestBody(req);
+
+  const currentCtcRaw = String(body.current_ctc_lpa ?? '').trim();
+  const expectedCtcRaw = String(body.expected_ctc_lpa ?? '').trim();
+  const noticeDaysVal = parseNoticeDays(body.notice_period_days ?? body.notice_period_label);
+  const noticeLabel = String(body.notice_period_label || (noticeDaysVal !== null ? `${noticeDaysVal} days` : '')).trim();
+  const currentLocation = String(body.current_location || '').trim().slice(0, 120);
+  const openToRelocate = body.open_to_relocate === 'no' ? 'no' : 'yes';
+  const { label: preferredLanguage } = normalizeSarvamLanguage(body.preferred_language || 'English');
+  const willingAiCall = body.willing_ai_call !== false;
+
+  if (!noticeLabel) {
+    throw new HttpError(400, 'Please select your notice period.', 'MISSING_NOTICE');
+  }
+  if (!currentLocation) {
+    throw new HttpError(400, 'Please enter your current city / location.', 'MISSING_LOCATION');
+  }
+  if (willingAiCall && !expectedCtcRaw) {
+    throw new HttpError(400, 'Please enter your expected annual CTC (in LPA).', 'MISSING_CTC');
+  }
+
+  const job = (data.job_id ? await resolveJobRecord(db, data.job_id) : null) || {
+    location: data.job_location,
+    workMode: data.work_mode,
+  };
+
+  const answers = {
+    current_ctc_lpa: currentCtcRaw || '0',
+    expected_ctc_lpa: expectedCtcRaw || '0',
+    notice_period_days: noticeDaysVal,
+    notice_period_label: noticeLabel,
+    current_location: currentLocation,
+    open_to_relocate: openToRelocate,
+    preferred_language: preferredLanguage,
+    willing_ai_call: willingAiCall,
+  };
+
+  const evalRes = evaluatePreScreenDisqualifiers({
+    answers,
+    job,
+    customBudgetMaxLpa: data.budget_max_lpa,
+    customMaxNoticeDays: data.max_notice_days,
+  });
+
+  const newStatus = evalRes.passed ? 'passed' : 'disqualified';
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+
+  await snap.ref.set(
+    {
+      status: newStatus,
+      answers,
+      disqualification_reasons: evalRes.reasons,
+      evaluated_budget_max_lpa: evalRes.budgetMaxLpa || null,
+      evaluated_expected_ctc_lpa: evalRes.expectedCtcLpa || null,
+      submitted_at: nowIso,
+      submitted_at_ms: nowMs,
+      updated_at: getServerTimestamp(),
+      updated_at_ms: nowMs,
+    },
+    { merge: true }
+  );
+
+  // Sync verified details back to the candidate document
+  if (data.candidate_id) {
+    const collections = [
+      data.candidate_collection,
+      'resumeDumpCandidates',
+      'resumeDump',
+      'candidateApplications',
+      'jobApplications',
+    ].filter(Boolean);
+
+    const candUpdate = {
+      currentCTC: answers.current_ctc_lpa,
+      expectedCTC: answers.expected_ctc_lpa,
+      noticePeriod: answers.notice_period_label,
+      currentCity: answers.current_location,
+      preferredScreeningLanguage: preferredLanguage,
+      preScreenStatus: newStatus,
+      preScreenToken: cleanToken,
+      preScreenJobId: data.job_id || null,
+      preScreenAnswers: answers,
+      preScreenDisqualificationReasons: evalRes.reasons,
+      preScreenAt: nowIso,
+      aiCallConsentStatus: willingAiCall ? 'granted' : 'declined',
+      aiCallConsentMethod: willingAiCall ? 'whatsapp_prescreen_link' : 'whatsapp_prescreen_declined',
+      aiCallConsentAt: nowIso,
+    };
+
+    for (const col of Array.from(new Set(collections))) {
+      try {
+        const ref = db.collection(col).doc(String(data.candidate_id));
+        const existingSnap = await ref.get();
+        if (existingSnap.exists) {
+          await ref.set(candUpdate, { merge: true });
+        }
+      } catch {
+        // Ignore individual collection update errors
+      }
+    }
+  }
+
+  return res.status(200).json({
+    success: true,
+    status: newStatus,
+    submitted: true,
+    message: willingAiCall
+      ? 'Thank you! Your availability, location, and CTC details have been recorded for the hiring team.'
+      : 'Thank you for letting us know your preference.',
+  });
+}
+
 async function handleUsage(req, res) {
   if (req.method !== 'GET') {
     throw new HttpError(405, 'Method Not Allowed.');
@@ -1356,7 +1763,7 @@ async function handleUsage(req, res) {
   const sarvamCfg = getSarvamConfig();
   const { dayKey, monthKey } = getDateKeys();
 
-  const [dailySnap, monthlySnap, recentSnap] = await Promise.all([
+  const [dailySnap, monthlySnap, recentSnap, teamSettings] = await Promise.all([
     db.collection('ai_screening_usage_daily').doc(`${actor.teamId}_${dayKey}`).get(),
     db.collection('ai_screening_usage').doc(`${actor.teamId}_${monthKey}`).get(),
     db
@@ -1364,6 +1771,7 @@ async function handleUsage(req, res) {
       .where('team_id', '==', actor.teamId)
       .limit(100)
       .get(),
+    getTeamScreeningSettings(db, actor.teamId),
   ]);
 
   const daily = dailySnap.exists
@@ -1389,10 +1797,13 @@ async function handleUsage(req, res) {
     missingSarvamKeys: sarvamCfg.missingKeys,
     dayKey,
     monthKey,
+    settings: teamSettings,
     limits: {
       dailyCallLimit: policy.dailyCallLimit,
       monthlyCallLimit: policy.monthlyCallLimit,
       maxDurationSeconds: policy.maxDurationSeconds,
+      defaultMaxDurationSeconds: policy.defaultMaxDurationSeconds,
+      defaultMinMatchScore: policy.defaultMinMatchScore,
       duplicateWindowMinutes: policy.duplicateWindowMinutes,
       retentionDays: policy.retentionDays,
       maxRecordingRetries: policy.maxRecordingRetries,
@@ -1436,6 +1847,14 @@ export default async function handler(req, res) {
         return await handleWebhook(req, res);
       case 'usage':
         return await handleUsage(req, res);
+      case 'settings':
+        return await handleSettingsUpdate(req, res);
+      case 'prescreen-create':
+        return await handleCreatePreScreen(req, res);
+      case 'public-prescreen':
+        return req.method === 'POST'
+          ? await handlePublicSubmitPreScreen(req, res, id)
+          : await handlePublicGetPreScreen(req, res, id);
       case 'consent':
         return await handleConsentUpdate(req, res);
       case 'public-recording':

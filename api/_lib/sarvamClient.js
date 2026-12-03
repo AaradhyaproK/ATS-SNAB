@@ -34,6 +34,16 @@ export function getSarvamConfig() {
     .map(([key]) => key);
 
   const parsedVersion = Number.parseInt(appVersionRaw || '1', 10);
+  const appId3m = cleanEnv(process.env.SARVAM_APP_ID_3M || process.env.SARVAM_APP_ID_180);
+  const appVersion3m = Number.parseInt(
+    cleanEnv(process.env.SARVAM_APP_VERSION_3M || process.env.SARVAM_APP_VERSION_180) || appVersionRaw || '1',
+    10
+  );
+  const appId5m = cleanEnv(process.env.SARVAM_APP_ID_5M || process.env.SARVAM_APP_ID_300);
+  const appVersion5m = Number.parseInt(
+    cleanEnv(process.env.SARVAM_APP_VERSION_5M || process.env.SARVAM_APP_VERSION_300) || appVersionRaw || '1',
+    10
+  );
 
   return {
     apiKey,
@@ -41,6 +51,10 @@ export function getSarvamConfig() {
     workspaceId,
     appId,
     appVersion: Number.isFinite(parsedVersion) && parsedVersion > 0 ? parsedVersion : 1,
+    appId3m: appId3m || null,
+    appVersion3m: Number.isFinite(appVersion3m) && appVersion3m > 0 ? appVersion3m : 1,
+    appId5m: appId5m || null,
+    appVersion5m: Number.isFinite(appVersion5m) && appVersion5m > 0 ? appVersion5m : 1,
     connectionId,
     agentPhone,
     webhookId,
@@ -137,8 +151,19 @@ export async function createSarvamOutboundCall({
   agentVariables,
   webhookUrl,
   metadata,
+  maxDurationSeconds,
 }) {
   const cfg = assertSarvamConfigured();
+  const durSec = Number(maxDurationSeconds || agentVariables?.max_duration_seconds || 0);
+  let chosenAppId = cfg.appId;
+  let chosenAppVersion = cfg.appVersion;
+  if (durSec > 0 && durSec <= 180 && cfg.appId3m) {
+    chosenAppId = cfg.appId3m;
+    chosenAppVersion = cfg.appVersion3m || 1;
+  } else if (durSec > 180 && durSec <= 300 && cfg.appId5m) {
+    chosenAppId = cfg.appId5m;
+    chosenAppVersion = cfg.appVersion5m || 1;
+  }
   const normalizedAgentPhone = normalizePhoneToE164(cfg.agentPhone) || cfg.agentPhone;
   const normalizedUserPhone = normalizePhoneToE164(candidatePhone);
 
@@ -162,8 +187,8 @@ export async function createSarvamOutboundCall({
   const sendOutboundRequest = async (varsMap) => {
     const payload = {
       app_config: {
-        app_id: cfg.appId,
-        app_version: cfg.appVersion,
+        app_id: chosenAppId,
+        app_version: chosenAppVersion,
         connection_config: {
           connection_id: cfg.connectionId,
           agent_phone_number: normalizedAgentPhone,
@@ -232,8 +257,8 @@ export async function createSarvamOutboundCall({
 
   return {
     attemptId: String(data.attempt_id),
-    appId: cfg.appId,
-    appVersion: cfg.appVersion,
+    appId: chosenAppId,
+    appVersion: chosenAppVersion,
     raw: data,
   };
 }

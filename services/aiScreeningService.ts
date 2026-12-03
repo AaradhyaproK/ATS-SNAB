@@ -1,9 +1,16 @@
 import { auth } from './firebase';
 import {
+  fetchWhatsAppStatus,
+  sendWhatsAppMessage,
+  validatePhoneForWhatsApp,
+} from './waSenderService';
+import {
+  AiPreScreenSummary,
   AiScreeningLanguage,
   AiScreeningQuestionItem,
   AiScreeningRecord,
   AiScreeningRecruiterDecision,
+  AiScreeningTeamSettings,
 } from '../types';
 
 function getApiBase() {
@@ -56,6 +63,15 @@ export interface ScreeningPreviewResponse {
     consentRecordId: string | null;
     method: string | null;
   };
+  matchScore?: number;
+  matchDetails?: {
+    overallScore: number;
+    matchedSkills: string[];
+    missingSkills: string[];
+    resumeAnalysisStatus: string;
+  };
+  preScreen?: AiPreScreenSummary | null;
+  teamSettings?: AiScreeningTeamSettings;
   candidateSummary: {
     id: string;
     name: string;
@@ -84,10 +100,13 @@ export interface AiScreeningUsageResponse {
   missingSarvamKeys: string[];
   dayKey: string;
   monthKey: string;
+  settings?: AiScreeningTeamSettings;
   limits: {
     dailyCallLimit: number;
     monthlyCallLimit: number;
     maxDurationSeconds: number;
+    defaultMaxDurationSeconds?: number;
+    defaultMinMatchScore?: number;
     duplicateWindowMinutes: number;
     retentionDays: number;
     maxRecordingRetries: number;
@@ -118,6 +137,8 @@ export async function previewAiVoiceScreening(params: {
   candidateEmail?: string;
   language: AiScreeningLanguage;
   maxDurationSeconds?: number;
+  bypassMatchGate?: boolean;
+  bypassPreScreenGate?: boolean;
 }): Promise<ScreeningPreviewResponse> {
   return apiRequest<ScreeningPreviewResponse>('/api/ai-screening/start', {
     method: 'POST',
@@ -135,6 +156,8 @@ export async function startAiVoiceScreeningCall(params: {
   language: AiScreeningLanguage;
   maxDurationSeconds?: number;
   questions: AiScreeningQuestionItem[];
+  bypassMatchGate?: boolean;
+  bypassPreScreenGate?: boolean;
 }): Promise<{ success: boolean; screening: AiScreeningRecord }> {
   return apiRequest('/api/ai-screening/start', {
     method: 'POST',
@@ -255,6 +278,36 @@ export async function getAiScreeningUsage() {
   return apiRequest<AiScreeningUsageResponse>('/api/ai-screening/usage');
 }
 
+export async function updateAiScreeningSettings(payload: Partial<AiScreeningTeamSettings>) {
+  return apiRequest<{ success: boolean; settings: AiScreeningTeamSettings }>('/api/ai-screening/settings', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createAiPreScreenLink(params: {
+  candidateId: string;
+  jobId: string;
+  candidateEmail?: string;
+  maxBudgetLpa?: number;
+  maxNoticeDays?: number;
+  forceNew?: boolean;
+}) {
+  return apiRequest<{
+    success: boolean;
+    token: string;
+    shareUrl: string;
+    whatsappMessageText: string;
+    matchScore: number;
+    budgetMaxLpa: number | null;
+    maxNoticeDays: number | null;
+    preScreen: AiPreScreenSummary;
+  }>('/api/ai-screening/prescreen/create', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
 export async function createOrGetAiScreeningShareToken(screeningId: string) {
   return apiRequest<{ success: boolean; share_token: string; share_enabled: boolean }>(
     `/api/ai-screening/${encodeURIComponent(screeningId)}/share`,
@@ -275,6 +328,76 @@ async function publicApiRequest<T>(path: string): Promise<T> {
   return data as T;
 }
 
+export async function dispatchWhatsAppPreScreen(params: {
+  candidateId: string;
+  jobId: string;
+  candidateEmail?: string;
+  phone?: string;
+  maxBudgetLpa?: number;
+  maxNoticeDays?: number;
+  forceNew?: boolean;
+  whatsappSessionId?: string;
+  whatsappSessionPasscode?: string;
+}) {
+  const linkRes = await createAiPreScreenLink({
+    candidateId: params.candidateId,
+    jobId: params.jobId,
+    candidateEmail: params.candidateEmail,
+    maxBudgetLpa: params.maxBudgetLpa,
+    maxNoticeDays: params.maxNoticeDays,
+    forceNew: params.forceNew,
+  });
+
+  const phoneCheck = params.phone ? validatePhoneForWhatsApp(params.phone) : { isValid: false, formatted: '' };
+  let deliveryMode: 'whatsapp_api' | 'link_ready' = 'link_ready';
+  let whatsappError: string | null = null;
+
+  if (phoneCheck.isValid) {
+    try {
+      const waStatus = await fetchWhatsAppStatus(
+        params.whatsappSessionId,
+        params.whatsappSessionPasscode
+      );
+      if (
+        waStatus.status === 'connected' ||
+        waStatus.status === 'CONNECTED' ||
+        waStatus.status === 'READY'
+      ) {
+        const sent = await sendWhatsAppMessage(phoneCheck.formatted, linkRes.whatsappMessageText, {
+          sessionId: params.whatsappSessionId,
+          passcode: params.whatsappSessionPasscode,
+        });
+        if (sent.success) {
+          deliveryMode = 'whatsapp_api';
+        } else {
+          whatsappError = sent.error || 'WhatsApp gateway failed to send.';
+        }
+      }
+    } catch {
+      // Gateway unavailable — fall back cleanly to shareable link + wa.me action
+    }
+  }
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(linkRes.shareUrl);
+    }
+  } catch {
+    // Non-blocking if browser rejects clipboard without focus
+  }
+
+  const whatsappWebUrl = phoneCheck.isValid
+    ? `https://wa.me/${phoneCheck.formatted}?text=${encodeURIComponent(linkRes.whatsappMessageText)}`
+    : `https://wa.me/?text=${encodeURIComponent(linkRes.whatsappMessageText)}`;
+
+  return {
+    ...linkRes,
+    deliveryMode,
+    whatsappError,
+    whatsappWebUrl,
+  };
+}
+
 export async function getPublicAiScreeningReport(shareToken: string) {
   return publicApiRequest<{ success: boolean; screening: AiScreeningRecord }>(
     `/api/ai-screening/public/${encodeURIComponent(shareToken)}`
@@ -292,6 +415,61 @@ export async function getPublicAiScreeningRecordingSignedUrl(shareToken: string,
     channels: number;
     durationSeconds: number | null;
   }>(`/api/ai-screening/public/${encodeURIComponent(shareToken)}/recording?${qs.toString()}`);
+}
+
+export interface PublicPreScreenView {
+  token: string;
+  candidate_first_name: string;
+  job_title: string;
+  company_name: string;
+  job_location: string;
+  work_mode: string;
+  status: string;
+  already_submitted: boolean;
+  answers?: {
+    current_ctc_lpa?: string;
+    expected_ctc_lpa?: string;
+    notice_period_days?: number | null;
+    notice_period_label?: string;
+    current_location?: string;
+    open_to_relocate?: string;
+    preferred_language?: string;
+    willing_ai_call?: boolean;
+  } | null;
+}
+
+export async function getPublicAiPreScreen(token: string) {
+  return publicApiRequest<{ success: boolean; prescreen: PublicPreScreenView }>(
+    `/api/ai-screening/public/prescreen/${encodeURIComponent(token)}`
+  );
+}
+
+export async function submitPublicAiPreScreen(
+  token: string,
+  payload: {
+    current_ctc_lpa: string;
+    expected_ctc_lpa: string;
+    notice_period_days: number;
+    notice_period_label: string;
+    current_location: string;
+    open_to_relocate: 'yes' | 'no';
+    preferred_language: 'English' | 'Hindi' | 'Marathi';
+    willing_ai_call: boolean;
+  }
+) {
+  const base = getApiBase();
+  const res = await fetch(`${base}/api/ai-screening/public/prescreen/${encodeURIComponent(token)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err: any = new Error(data?.error || `Failed to submit details (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data as { success: boolean; status: string; submitted: boolean; message: string };
 }
 
 export async function fetchPublicAiScreeningRecordingBlobUrl(shareToken: string, download = false) {

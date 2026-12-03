@@ -11,6 +11,7 @@ import {
 } from '../api/_lib/sarvamClient.js';
 import {
   buildSanitizedScreeningContext,
+  computeResumeJdMatchScore,
   generatePersonalizedScreeningQuestions,
   buildSarvamAgentVariables,
   extractStructuredScreeningResult,
@@ -20,6 +21,9 @@ import {
 import {
   computeEstimatedCostInr,
   computeNextRetryDelayMs,
+  evaluatePreScreenDisqualifiers,
+  parseNoticeDays,
+  parseSalaryBudgetInrLpa,
   validateCallEligibility,
 } from '../api/_lib/screeningPolicy.js';
 import {
@@ -403,14 +407,25 @@ test('Scenario 12 & Security: Blocks cross-recruiter access, missing consent, in
     },
   });
 
-  // Default behavior: pending candidates are eligible pre-call (verbal consent captured on call),
+  // Default behavior: pending candidates meeting JD match are eligible pre-call (verbal consent captured on call),
   // while declined/revoked candidates remain blocked.
+  const qualifiedPendingCandidate = {
+    id: 'cand_1',
+    name: 'Pending Consent',
+    phone: '9876543210',
+    skills: ['React'],
+    totalExperienceYears: 3,
+    matchScore: 75,
+    aiCallConsentStatus: 'pending',
+  };
+  const reactJob = { id: 'job_1', title: 'React Dev', skills: ['React'] };
+
   const pendingAllowed = await validateCallEligibility({
     db,
     actor: { uid: 'rec_1', teamId: 'team_1' },
-    candidate: { id: 'cand_1', name: 'Pending Consent', phone: '9876543210', aiCallConsentStatus: 'pending' },
+    candidate: qualifiedPendingCandidate,
     candidateId: 'cand_1',
-    job: { id: 'job_1', title: 'React Dev' },
+    job: reactJob,
     jobId: 'job_1',
   });
   assert.equal(pendingAllowed.e164Phone, '+919876543210');
@@ -422,7 +437,7 @@ test('Scenario 12 & Security: Blocks cross-recruiter access, missing consent, in
       actor: { uid: 'rec_1', teamId: 'team_1' },
       candidate: { id: 'cand_declined', name: 'Declined', phone: '9876543210', aiCallConsentStatus: 'declined' },
       candidateId: 'cand_declined',
-      job: { id: 'job_1', title: 'React Dev' },
+      job: reactJob,
       jobId: 'job_1',
     }),
     (err) => err.code === 'CONSENT_DECLINED'
@@ -436,9 +451,9 @@ test('Scenario 12 & Security: Blocks cross-recruiter access, missing consent, in
       validateCallEligibility({
         db,
         actor: { uid: 'rec_1', teamId: 'team_1' },
-        candidate: { id: 'cand_1', name: 'No Consent', phone: '9876543210', aiCallConsentStatus: 'pending' },
+        candidate: qualifiedPendingCandidate,
         candidateId: 'cand_1',
-        job: { id: 'job_1', title: 'React Dev' },
+        job: reactJob,
         jobId: 'job_1',
       }),
       (err) => err.code === 'CONSENT_REQUIRED'
@@ -455,9 +470,16 @@ test('Scenario 12 & Security: Blocks cross-recruiter access, missing consent, in
     validateCallEligibility({
       db,
       actor: { uid: 'rec_1', teamId: 'team_1' },
-      candidate: { id: 'cand_dup', name: 'Active Call', phone: '9876543210', aiCallConsentStatus: 'granted' },
+      candidate: {
+        id: 'cand_dup',
+        name: 'Active Call',
+        phone: '9876543210',
+        skills: ['React'],
+        matchScore: 80,
+        aiCallConsentStatus: 'granted',
+      },
       candidateId: 'cand_dup',
-      job: { id: 'job_1', title: 'React Dev' },
+      job: reactJob,
       jobId: 'job_1',
     }),
     (err) => err.code === 'DUPLICATE_ACTIVE_CALL'
@@ -792,4 +814,241 @@ test('Scenario 18: Public share token lookup and read-only serialization strip r
   assert.equal(sanitized.team_id, undefined);
   assert.equal(sanitized.recruiter_id, undefined);
   assert.equal(sanitized.recording_storage_key, undefined);
+});
+
+test('Scenario 19: Question count scales down strictly for 3-min/5-min caps and selects strict duration agent variables', async () => {
+  const prevBedrock = process.env.ANTHROPIC_API_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.BEDROCK_API_KEY;
+
+  try {
+    const job = {
+      id: 'job_1',
+      title: 'Full Stack Developer',
+      skills: ['React', 'Node.js', 'TypeScript', 'PostgreSQL'],
+      salaryRange: '6 - 10 LPA',
+      location: 'Pune',
+    };
+    const cand = {
+      id: 'cand_1',
+      name: 'Priya Nair',
+      totalExperienceYears: 3,
+      currentCompanyName: 'FinStack',
+      skills: ['React', 'Node.js', 'TypeScript'],
+    };
+
+    const res3m = await generatePersonalizedScreeningQuestions(cand, job, 'Auto', {
+      maxDurationSeconds: 180,
+      preScreenPassed: false,
+    });
+    assert.ok(res3m.questions.length <= 4 && res3m.questions.length >= 3);
+
+    const res3mPreScreened = await generatePersonalizedScreeningQuestions(
+      {
+        ...cand,
+        preScreenStatus: 'passed',
+        noticePeriod: '15 Days',
+        expectedCTC: '8',
+      },
+      job,
+      'Auto',
+      { maxDurationSeconds: 180, preScreenPassed: true }
+    );
+    assert.ok(res3mPreScreened.questions.length <= 3);
+    assert.ok(!res3mPreScreened.questions.some((q) => q.category === 'salary_expectation'));
+
+    const res5m = await generatePersonalizedScreeningQuestions(cand, job, 'English', {
+      maxDurationSeconds: 300,
+    });
+    assert.ok(res5m.questions.length <= 6);
+
+    const vars3m = buildSarvamAgentVariables({
+      screeningId: 'scr_3m',
+      ctx: res3m.context,
+      questions: res3m.questions,
+      preferredLanguage: 'Auto',
+      maxDurationSeconds: 180,
+    });
+    assert.equal(vars3m.max_duration_seconds, '180');
+    assert.equal(vars3m.target_duration_minutes, '3');
+    assert.equal(vars3m.soft_wrap_up_seconds, '145');
+    assert.ok(vars3m.strict_time_limit_prompt.includes('end_call'));
+    assert.ok(vars3m.screening_questions.includes('STRICT 3-MINUTE BUDGET (180s MAX)'));
+  } finally {
+    if (prevBedrock) process.env.ANTHROPIC_API_KEY = prevBedrock;
+  }
+
+  // Test optional duration-specific Sarvam agent routing (SARVAM_APP_ID_3M / 5M)
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_APP_ID_3M: process.env.SARVAM_APP_ID_3M,
+    SARVAM_APP_ID_5M: process.env.SARVAM_APP_ID_5M,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'app_default';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_APP_ID_3M = 'app_3m_strict';
+  process.env.SARVAM_APP_ID_5M = 'app_5m_strict';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918064265512';
+
+  const seenAppIds = [];
+  try {
+    global.fetch = async (_url, opts) => {
+      const parsed = JSON.parse(opts.body);
+      seenAppIds.push(parsed.app_config.app_id);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ attempt_id: 'att_dur_1' }) };
+    };
+    await createSarvamOutboundCall({ candidatePhone: '9876543210', agentVariables: {}, maxDurationSeconds: 180 });
+    await createSarvamOutboundCall({ candidatePhone: '9876543210', agentVariables: {}, maxDurationSeconds: 300 });
+    assert.deepEqual(seenAppIds, ['app_3m_strict', 'app_5m_strict']);
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Scenario 20-21: Auto-screen blocks <60% match and CTC/Notice/Location disqualifiers unless WhatsApp pre-screen passed', async () => {
+  assert.equal(parseSalaryBudgetInrLpa('6 - 10 LPA'), 10);
+  assert.equal(parseSalaryBudgetInrLpa('80,000 / month'), 9.6);
+  assert.equal(parseSalaryBudgetInrLpa('1200000'), 12);
+  assert.equal(parseNoticeDays('2 months'), 60);
+  assert.equal(parseNoticeDays('Immediate'), 0);
+
+  const job = {
+    id: 'job_fs',
+    title: 'Senior React TypeScript Engineer',
+    skills: ['React', 'TypeScript', 'Next.js', 'GraphQL'],
+    minExperience: 3,
+    salaryRange: '6 - 8 LPA',
+    maxNoticeDays: 30,
+    location: 'Pune',
+  };
+
+  // Disqualifier check: candidate expects 2x budget (16 LPA vs 8 LPA) -> disqualified
+  const budgetFail = evaluatePreScreenDisqualifiers({
+    answers: {
+      current_ctc_lpa: '12',
+      expected_ctc_lpa: '16',
+      notice_period_days: 15,
+      current_location: 'Pune',
+      open_to_relocate: 'yes',
+      willing_ai_call: true,
+    },
+    job,
+  });
+  assert.equal(budgetFail.passed, false);
+  assert.ok(budgetFail.reasons.some((r) => r.includes('exceeds job budget')));
+
+  const noticeFail = evaluatePreScreenDisqualifiers({
+    answers: {
+      expected_ctc_lpa: '7.5',
+      notice_period_days: 60,
+      current_location: 'Pune',
+      open_to_relocate: 'yes',
+      willing_ai_call: true,
+    },
+    job,
+  });
+  assert.equal(noticeFail.passed, false);
+  assert.ok(noticeFail.reasons.some((r) => r.includes('exceeds limit')));
+
+  const goodPreScreen = evaluatePreScreenDisqualifiers({
+    answers: {
+      expected_ctc_lpa: '8',
+      notice_period_days: 15,
+      current_location: 'Pune',
+      open_to_relocate: 'yes',
+      willing_ai_call: true,
+    },
+    job,
+  });
+  assert.equal(goodPreScreen.passed, true);
+
+  // Match threshold gating in validateCallEligibility
+  const db = createInMemoryDb({
+    ai_prescreens: {
+      tok_passed: {
+        token: 'tok_passed',
+        candidate_id: 'cand_low_but_prescreened',
+        job_id: 'job_fs',
+        status: 'passed',
+        answers: {
+          current_ctc_lpa: '5',
+          expected_ctc_lpa: '7',
+          notice_period_days: 15,
+          notice_period_label: '15 Days',
+          current_location: 'Pune',
+        },
+      },
+      tok_disqualified: {
+        token: 'tok_disqualified',
+        candidate_id: 'cand_strong_over_budget',
+        job_id: 'job_fs',
+        status: 'disqualified',
+        disqualification_reasons: ['Expected CTC (₹16 LPA) exceeds job budget (₹8 LPA).'],
+      },
+    },
+  });
+
+  const lowMatch = computeResumeJdMatchScore(
+    { id: 'cand_low', skills: ['Java'], totalExperienceYears: 1 },
+    job
+  );
+  assert.ok(lowMatch.overallScore < 60);
+
+  await assert.rejects(
+    validateCallEligibility({
+      db,
+      actor: { uid: 'rec_1', teamId: 'team_1' },
+      candidate: { id: 'cand_low', name: 'Java Junior', phone: '9876543210', skills: ['Java'], totalExperienceYears: 1 },
+      candidateId: 'cand_low',
+      job,
+      jobId: 'job_fs',
+    }),
+    (err) => err.code === 'LOW_MATCH_SCORE'
+  );
+
+  // Low-match candidate who passed WhatsApp pre-screen is eligible without manual override
+  const allowedViaPreScreen = await validateCallEligibility({
+    db,
+    actor: { uid: 'rec_1', teamId: 'team_1' },
+    candidate: { id: 'cand_low_but_prescreened', name: 'PreScreened Fit', phone: '9876543210', skills: ['Java'], totalExperienceYears: 1 },
+    candidateId: 'cand_low_but_prescreened',
+    job,
+    jobId: 'job_fs',
+  });
+  assert.equal(allowedViaPreScreen.preScreen.status, 'passed');
+
+  // Strong-match candidate asking 2x budget in WhatsApp pre-screen is blocked BEFORE wasting a call
+  await assert.rejects(
+    validateCallEligibility({
+      db,
+      actor: { uid: 'rec_1', teamId: 'team_1' },
+      candidate: {
+        id: 'cand_strong_over_budget',
+        name: 'Expensive Senior',
+        phone: '9876543210',
+        skills: ['React', 'TypeScript', 'Next.js', 'GraphQL'],
+        totalExperienceYears: 5,
+      },
+      candidateId: 'cand_strong_over_budget',
+      job,
+      jobId: 'job_fs',
+    }),
+    (err) => err.code === 'PRESCREEN_DISQUALIFIED'
+  );
 });

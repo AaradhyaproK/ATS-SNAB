@@ -9,10 +9,12 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Copy,
   DollarSign,
   ExternalLink,
   Filter,
   Loader2,
+  MessageSquare,
   Pause,
   PhoneCall,
   PhoneOff,
@@ -22,6 +24,7 @@ import {
   Search,
   Share2,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   User,
   Volume2,
@@ -33,6 +36,7 @@ import { useAuth } from '../context/AuthContext';
 import {
   AiScreeningUsageResponse,
   createOrGetAiScreeningShareToken,
+  dispatchWhatsAppPreScreen,
   fetchAiScreeningRecordingBlobUrl,
   getAiScreeningRecordingSignedUrl,
   getAiScreeningUsage,
@@ -41,6 +45,7 @@ import {
   ScreeningPreviewResponse,
   startAiVoiceScreeningCall,
   submitAiScreeningReview,
+  updateAiScreeningSettings,
 } from '../services/aiScreeningService';
 import type {
   AiScreeningLanguage,
@@ -151,12 +156,20 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const [candActiveIdx, setCandActiveIdx] = useState<number>(0);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>('');
   const [callLanguage, setCallLanguage] = useState<AiScreeningLanguage>('Auto');
-  const [callMaxDuration, setCallMaxDuration] = useState<number>(420);
+  const [callMaxDuration, setCallMaxDuration] = useState<number>(180);
   const [previewData, setPreviewData] = useState<ScreeningPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
   const [callModalError, setCallModalError] = useState<string>('');
   const [placingCall, setPlacingCall] = useState<boolean>(false);
   const [grantingConsent, setGrantingConsent] = useState<boolean>(false);
+  const [bypassGateModal, setBypassGateModal] = useState<boolean>(false);
+  const [sendingPreScreenModal, setSendingPreScreenModal] = useState<boolean>(false);
+  const [preScreenModalInfo, setPreScreenModalInfo] = useState<{
+    shareUrl: string;
+    whatsappWebUrl: string;
+    deliveryMode: string;
+  } | null>(null);
+  const [savingSettings, setSavingSettings] = useState<boolean>(false);
 
   // Search, Filter & Sort state
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -171,10 +184,33 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     try {
       const data = await getAiScreeningUsage();
       setUsage(data);
+      if (data.settings?.default_max_duration_seconds) {
+        setCallMaxDuration(data.settings.default_max_duration_seconds);
+      }
     } catch (err: any) {
       setError(err?.message || 'Unable to load AI Voice Screening usage metrics.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSaveScreeningSettings = async (patch: {
+    min_match_score?: number;
+    require_prescreen_before_call?: boolean;
+    default_max_duration_seconds?: number;
+  }) => {
+    setSavingSettings(true);
+    try {
+      const res = await updateAiScreeningSettings(patch);
+      setUsage((prev) => (prev ? { ...prev, settings: res.settings } : prev));
+      if (res.settings?.default_max_duration_seconds) {
+        setCallMaxDuration(res.settings.default_max_duration_seconds);
+      }
+      messageBox.showSuccess('Cost-saving screening rule updated.');
+    } catch (err: any) {
+      messageBox.showError(err?.message || 'Failed to save screening settings.');
+    } finally {
+      setSavingSettings(false);
     }
   };
 
@@ -720,6 +756,8 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const handleOpenCallModal = () => {
     setPreviewData(null);
     setCallModalError('');
+    setBypassGateModal(false);
+    setPreScreenModalInfo(null);
     setJobDropdownOpen(false);
     setCandDropdownOpen(false);
     callDialogRef.current?.showModal();
@@ -728,13 +766,14 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     }
   };
 
-  const handlePreviewCallFromModal = async () => {
+  const handlePreviewCallFromModal = async (overrideMatch = false) => {
     if (!selectedJobId || !selectedCandidateId) {
       setCallModalError('Please select both a job and a candidate.');
       return;
     }
     setPreviewLoading(true);
     setCallModalError('');
+    setBypassGateModal(overrideMatch);
     try {
       const res = await previewAiVoiceScreening({
         candidateId: selectedCandidateId,
@@ -742,12 +781,45 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
         candidateEmail: selectedCandidateObj?.email || undefined,
         language: callLanguage,
         maxDurationSeconds: callMaxDuration,
+        bypassMatchGate: overrideMatch,
+        bypassPreScreenGate: overrideMatch,
       });
       setPreviewData(res);
     } catch (err: any) {
       setCallModalError(err?.message || 'Failed to prepare screening preview.');
     } finally {
       setPreviewLoading(false);
+    }
+  };
+
+  const handleSendPreScreenFromModal = async () => {
+    if (!selectedJobId || !selectedCandidateId) {
+      setCallModalError('Please select both a job and a candidate first.');
+      return;
+    }
+    setSendingPreScreenModal(true);
+    setCallModalError('');
+    try {
+      const res = await dispatchWhatsAppPreScreen({
+        candidateId: selectedCandidateId,
+        jobId: selectedJobId,
+        candidateEmail: selectedCandidateObj?.email || undefined,
+        phone: selectedCandidateObj?.phone || undefined,
+      });
+      setPreScreenModalInfo({
+        shareUrl: res.shareUrl,
+        whatsappWebUrl: res.whatsappWebUrl,
+        deliveryMode: res.deliveryMode,
+      });
+      if (res.deliveryMode === 'whatsapp_api') {
+        messageBox.showSuccess('WhatsApp pre-screen sent to candidate.');
+      } else {
+        messageBox.showSuccess('Pre-screen link copied! Click Open WhatsApp below.');
+      }
+    } catch (err: any) {
+      setCallModalError(err?.message || 'Unable to generate WhatsApp pre-screen link.');
+    } finally {
+      setSendingPreScreenModal(false);
     }
   };
 
@@ -764,7 +836,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
         note: 'Documented by recruiter from AI Voice Screening console before placing call.',
       });
       messageBox.showSuccess('Candidate call & recording consent logged.');
-      await handlePreviewCallFromModal();
+      await handlePreviewCallFromModal(bypassGateModal);
     } catch (err: any) {
       setCallModalError(err?.message || 'Failed to record consent.');
     } finally {
@@ -784,6 +856,8 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
         language: callLanguage,
         maxDurationSeconds: callMaxDuration,
         questions: previewData.questions,
+        bypassMatchGate: bypassGateModal,
+        bypassPreScreenGate: bypassGateModal,
       });
       callDialogRef.current?.close();
       setPreviewData(null);
@@ -955,6 +1029,80 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                 <p className="text-[11px] text-[#73766C]">
                   Total connected time: {formatMinutes(usage.monthly.total_duration_seconds)}
                 </p>
+              </div>
+            </div>
+
+            {/* Auto-Screen & Cost Control Guard */}
+            <div className="rounded-2xl border border-[#E4E7DC] bg-white px-5 py-3.5 shadow-2xs flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5 min-w-[220px]">
+                <div className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700 shrink-0">
+                  <SlidersHorizontal size={15} />
+                </div>
+                <div>
+                  <h2 className="text-xs font-extrabold text-[#111215]">
+                    Auto-Screen &amp; Call Budget Controls
+                  </h2>
+                  <p className="text-[11px] text-[#575A51]">
+                    Skip low-match candidates or verify CTC &amp; notice via ₹0 WhatsApp pre-screen first.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <label className="flex items-center gap-1.5 font-semibold text-[#111215]">
+                  <span className="text-[11px] text-[#575A51]">Min JD Match:</span>
+                  <select
+                    aria-label="Minimum JD Match threshold for outbound AI calls"
+                    disabled={savingSettings}
+                    value={usage.settings?.min_match_score ?? 60}
+                    onChange={(e) =>
+                      handleSaveScreeningSettings({ min_match_score: Number(e.target.value) })
+                    }
+                    className="h-8 px-2 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-bold text-[#111215] outline-none cursor-pointer"
+                  >
+                    <option value={60}>60% (Recommended)</option>
+                    <option value={70}>70% (Strict)</option>
+                    <option value={75}>75% (Top Fits)</option>
+                    <option value={50}>50% (Broad)</option>
+                    <option value={0}>0% (Off / Call Anyone)</option>
+                  </select>
+                </label>
+
+                <label className="flex items-center gap-1.5 font-semibold text-[#111215]">
+                  <span className="text-[11px] text-[#575A51]">Default Cap:</span>
+                  <select
+                    aria-label="Default AI call duration cap"
+                    disabled={savingSettings}
+                    value={usage.settings?.default_max_duration_seconds ?? 180}
+                    onChange={(e) =>
+                      handleSaveScreeningSettings({
+                        default_max_duration_seconds: Number(e.target.value),
+                      })
+                    }
+                    className="h-8 px-2 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-bold text-[#111215] outline-none cursor-pointer"
+                  >
+                    <option value={180}>3 min (Strict)</option>
+                    <option value={300}>5 min (Strict)</option>
+                    <option value={420}>7 min</option>
+                  </select>
+                </label>
+
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={savingSettings}
+                    checked={Boolean(usage.settings?.require_prescreen_before_call)}
+                    onChange={(e) =>
+                      handleSaveScreeningSettings({
+                        require_prescreen_before_call: e.target.checked,
+                      })
+                    }
+                    className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                  />
+                  <span className="text-[11px] font-bold text-[#111215]">
+                    Require WhatsApp Pre-Screen First
+                  </span>
+                </label>
               </div>
             </div>
 
@@ -1777,20 +1925,37 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                     <select
                       id={callDurSelectId}
                       value={callMaxDuration}
-                      onChange={(e) => setCallMaxDuration(Number(e.target.value))}
+                      onChange={(e) => {
+                        setCallMaxDuration(Number(e.target.value));
+                        setPreviewData(null);
+                      }}
                       className="w-full h-9 px-2.5 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer"
                     >
-                      <option value={180}>3 minutes</option>
-                      <option value={300}>5 minutes</option>
+                      <option value={180}>3 minutes (Strict — Lowest Cost)</option>
+                      <option value={300}>5 minutes (Strict Cap)</option>
                       <option value={420}>7 minutes</option>
                     </select>
                   </div>
                 </div>
 
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={handlePreviewCallFromModal}
+                    onClick={handleSendPreScreenFromModal}
+                    disabled={sendingPreScreenModal || !selectedJobId || !selectedCandidateId}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-600/40 bg-emerald-50 text-emerald-900 font-bold text-xs hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+                  >
+                    {sendingPreScreenModal ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <MessageSquare size={13} />
+                    )}
+                    <span>{sendingPreScreenModal ? 'Preparing...' : 'Send WhatsApp Pre-Screen (₹0)'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handlePreviewCallFromModal(false)}
                     disabled={previewLoading || !selectedJobId || !selectedCandidateId}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#111215] text-white font-bold text-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
                   >
@@ -1803,34 +1968,92 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   </button>
                 </div>
 
+                {preScreenModalInfo && (
+                  <div className="p-2.5 rounded-xl border border-emerald-300 bg-emerald-50 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="font-bold text-emerald-900">
+                      {preScreenModalInfo.deliveryMode === 'whatsapp_api'
+                        ? 'Pre-screen WhatsApp sent! Candidate notice/CTC/location updates auto-sync.'
+                        : 'Pre-screen link copied! Send on WhatsApp before spending AI call credits:'}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={preScreenModalInfo.whatsappWebUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold hover:bg-emerald-700"
+                      >
+                        <MessageSquare size={11} />
+                        <span>Open WhatsApp</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(preScreenModalInfo.shareUrl);
+                          messageBox.showSuccess('Pre-screen link copied.');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-600/30 bg-white text-emerald-900 font-bold cursor-pointer"
+                      >
+                        <Copy size={11} />
+                        <span>Copy Link</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {previewData && (
                   <div className="space-y-3 pt-2 border-t border-[#E4E7DC]">
                     {!previewData.eligible && (
                       <div className="p-3 rounded-xl border border-rose-300 bg-rose-50 text-rose-800 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-bold flex items-center gap-1.5">
-                            <PhoneOff size={14} /> Call Blocked
+                            <PhoneOff size={14} /> Call Blocked — Cost Guard
                           </span>
-                          {previewData.blockingReasons.some(
-                            (r) =>
-                              r.code === 'CONSENT_REQUIRED' ||
-                              r.code === 'NO_CONSENT' ||
-                              r.code === 'NOT_GRANTED'
-                          ) && (
-                            <button
-                              type="button"
-                              onClick={handleGrantConsentFromModal}
-                              disabled={grantingConsent}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
-                            >
-                              {grantingConsent ? (
-                                <Loader2 size={11} className="animate-spin" />
-                              ) : (
-                                <ShieldCheck size={11} />
-                              )}
-                              <span>Log Candidate Consent Now</span>
-                            </button>
-                          )}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {previewData.blockingReasons.some(
+                              (r) => r.code === 'LOW_MATCH_SCORE' || r.code === 'PRESCREEN_REQUIRED'
+                            ) && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={handleSendPreScreenFromModal}
+                                  disabled={sendingPreScreenModal}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                                >
+                                  <MessageSquare size={11} />
+                                  <span>WhatsApp Pre-Screen (₹0)</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handlePreviewCallFromModal(true)}
+                                  disabled={previewLoading}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-400 bg-white hover:bg-rose-100 text-rose-900 font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                                >
+                                  <Check size={11} />
+                                  <span>Override &amp; Allow Call</span>
+                                </button>
+                              </>
+                            )}
+                            {previewData.blockingReasons.some(
+                              (r) =>
+                                r.code === 'CONSENT_REQUIRED' ||
+                                r.code === 'NO_CONSENT' ||
+                                r.code === 'NOT_GRANTED'
+                            ) && (
+                              <button
+                                type="button"
+                                onClick={handleGrantConsentFromModal}
+                                disabled={grantingConsent}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                              >
+                                {grantingConsent ? (
+                                  <Loader2 size={11} className="animate-spin" />
+                                ) : (
+                                  <ShieldCheck size={11} />
+                                )}
+                                <span>Log Candidate Consent Now</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
                           {previewData.blockingReasons.map((r, i) => (
@@ -1842,8 +2065,35 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
                     <div className="p-3 rounded-xl bg-[#F8F9F5] border border-[#E4E7DC] space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-[#111215]">
-                        <span>Personalized Screening Questions ({previewData.questions.length})</span>
-                        <div className="flex items-center gap-2">
+                        <span>
+                          {previewData.questions.length} Questions • Strict{' '}
+                          {Math.round(previewData.maxDurationSeconds / 60)}-Min Cap
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {typeof previewData.matchScore === 'number' && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                previewData.matchScore >= (previewData.teamSettings?.min_match_score ?? 60)
+                                  ? 'bg-[#D4F82C] text-[#111215]'
+                                  : 'bg-amber-100 text-amber-800'
+                              }`}
+                            >
+                              {previewData.matchScore}% JD Match
+                            </span>
+                          )}
+                          {previewData.preScreen?.status && (
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                previewData.preScreen.status === 'passed'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : previewData.preScreen.status === 'disqualified'
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              Pre-Screen: {previewData.preScreen.status}
+                            </span>
+                          )}
                           <span
                             className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                               previewData.consent?.status === 'declined' ||

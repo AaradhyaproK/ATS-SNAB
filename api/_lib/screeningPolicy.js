@@ -1,5 +1,6 @@
 import { HttpError, getServerTimestamp } from './firebaseServer.js';
 import { normalizePhoneToE164 } from './sarvamClient.js';
+import { computeResumeJdMatchScore } from './questionGenerator.js';
 
 function numEnv(name, fallback) {
   const val = Number(process.env[name]);
@@ -8,6 +9,18 @@ function numEnv(name, fallback) {
 
 export function getScreeningPolicyConfig() {
   const maxDurationSeconds = Math.min(900, Math.max(120, numEnv('SARVAM_MAX_CALL_DURATION_SEC', 420)));
+  const defaultMaxDurationSeconds = Math.min(
+    maxDurationSeconds,
+    Math.max(120, numEnv('SARVAM_DEFAULT_CALL_DURATION_SEC', 180))
+  );
+  const minMatchRaw = Number(process.env.SARVAM_MIN_MATCH_SCORE);
+  const defaultMinMatchScore =
+    process.env.SARVAM_MIN_MATCH_SCORE !== undefined &&
+    process.env.SARVAM_MIN_MATCH_SCORE !== '' &&
+    Number.isFinite(minMatchRaw) &&
+    minMatchRaw >= 0
+      ? Math.min(100, Math.round(minMatchRaw))
+      : 60;
   const dailyCallLimit = Math.floor(numEnv('SARVAM_DAILY_CALL_LIMIT', 100));
   const monthlyCallLimit = Math.floor(numEnv('SARVAM_MONTHLY_CALL_LIMIT', 2000));
   const duplicateWindowMinutes = Math.floor(numEnv('SARVAM_DUPLICATE_WINDOW_MINUTES', 15));
@@ -18,6 +31,8 @@ export function getScreeningPolicyConfig() {
 
   return {
     maxDurationSeconds,
+    defaultMaxDurationSeconds,
+    defaultMinMatchScore,
     dailyCallLimit,
     monthlyCallLimit,
     duplicateWindowMinutes,
@@ -25,6 +40,168 @@ export function getScreeningPolicyConfig() {
     maxRecordingRetries,
     sarvamCostPerMinInr,
     telephonyCostPerMinInr,
+  };
+}
+
+export function parseSalaryBudgetInrLpa(rawValue) {
+  if (rawValue === null || rawValue === undefined) return null;
+  if (typeof rawValue === 'number') {
+    if (!Number.isFinite(rawValue) || rawValue <= 0) return null;
+    if (rawValue >= 50000) return Number((rawValue / 100000).toFixed(2));
+    return Number(rawValue.toFixed(2));
+  }
+
+  const text = String(rawValue).trim().toLowerCase();
+  if (!text || /unpaid|volunteer|negotiable|not\s*disclosed|tbd|competitive/i.test(text)) {
+    return null;
+  }
+
+  const matches = Array.from(text.matchAll(/(\d+(?:,\d+)*(?:\.\d+)?)\s*(k|lakh|lakhs|lac|lpa|l|cr|crore)?/gi));
+  const vals = [];
+  for (const m of matches) {
+    const num = Number(String(m[1]).replace(/,/g, ''));
+    if (!Number.isFinite(num) || num <= 0) continue;
+    const unit = (m[2] || '').toLowerCase();
+    if (unit === 'cr' || unit === 'crore') vals.push(num * 100);
+    else if (unit === 'k') vals.push(num * 1000);
+    else vals.push(num);
+  }
+
+  if (vals.length === 0) return null;
+  const maxNum = Math.max(...vals);
+  const isMonthly = /\/\s*m(?:o|onth)?\b|per\s*month|monthly|\bpm\b/i.test(text);
+
+  if (isMonthly) {
+    const monthlyRupees = maxNum < 500 ? maxNum * 1000 : maxNum;
+    return Number(((monthlyRupees * 12) / 100000).toFixed(2));
+  }
+
+  if (maxNum >= 50000) {
+    return Number((maxNum / 100000).toFixed(2));
+  }
+  return Number(maxNum.toFixed(2));
+}
+
+export function parseNoticeDays(rawValue) {
+  if (rawValue === null || rawValue === undefined || rawValue === '') return null;
+  if (typeof rawValue === 'number') {
+    return Number.isFinite(rawValue) && rawValue >= 0 ? Math.round(rawValue) : null;
+  }
+
+  const text = String(rawValue).trim().toLowerCase();
+  if (!text) return null;
+  if (/immediate|imm\b|available now|right away|0\s*days?/i.test(text)) return 0;
+  if (/serving/i.test(text) && !/\d/.test(text)) return 15;
+
+  const match = text.match(/(\d+(?:\.\d+)?)\s*(month|months|mo|week|weeks|wk|day|days|d\b)?/i);
+  if (!match) return null;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val < 0) return null;
+  const unit = (match[2] || 'day').toLowerCase();
+  if (unit.startsWith('mo')) return Math.round(val * 30);
+  if (unit.startsWith('w')) return Math.round(val * 7);
+  return Math.round(val);
+}
+
+export async function getTeamScreeningSettings(db, teamId) {
+  const policy = getScreeningPolicyConfig();
+  const defaults = {
+    min_match_score: policy.defaultMinMatchScore,
+    require_prescreen_before_call: false,
+    default_max_duration_seconds: policy.defaultMaxDurationSeconds,
+  };
+
+  if (!db || !teamId) return defaults;
+  try {
+    const snap = await db.collection('ai_screening_settings').doc(String(teamId)).get();
+    if (!snap.exists) return defaults;
+    const data = snap.data() || {};
+    const minScoreNum = Number(data.min_match_score);
+    const durNum = Number(data.default_max_duration_seconds);
+    return {
+      min_match_score:
+        data.min_match_score !== undefined &&
+        data.min_match_score !== null &&
+        Number.isFinite(minScoreNum) &&
+        minScoreNum >= 0
+          ? Math.min(100, Math.round(minScoreNum))
+          : defaults.min_match_score,
+      require_prescreen_before_call: Boolean(data.require_prescreen_before_call),
+      default_max_duration_seconds:
+        Number.isFinite(durNum) && durNum >= 120
+          ? Math.min(policy.maxDurationSeconds, Math.round(durNum))
+          : defaults.default_max_duration_seconds,
+      updated_at_ms: data.updated_at_ms || null,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function evaluatePreScreenDisqualifiers({
+  answers = {},
+  job = {},
+  customBudgetMaxLpa = null,
+  customMaxNoticeDays = null,
+}) {
+  const reasons = [];
+  const budgetMaxLpa =
+    Number(customBudgetMaxLpa) > 0
+      ? Number(customBudgetMaxLpa)
+      : parseSalaryBudgetInrLpa(
+          job?.maxSalary ?? job?.budgetMaxLpa ?? job?.salaryRange ?? job?.salary
+        );
+  const expectedCtcLpa = parseSalaryBudgetInrLpa(answers?.expected_ctc_lpa);
+
+  if (budgetMaxLpa && expectedCtcLpa && expectedCtcLpa > Number((budgetMaxLpa * 1.1).toFixed(2))) {
+    reasons.push(
+      `Expected CTC (₹${expectedCtcLpa} LPA) exceeds job budget (₹${budgetMaxLpa} LPA).`
+    );
+  }
+
+  const maxNoticeDays =
+    Number(customMaxNoticeDays) > 0
+      ? Number(customMaxNoticeDays)
+      : parseNoticeDays(job?.maxNoticeDays ?? job?.maxNoticePeriod ?? job?.noticePeriod);
+  const candNoticeDays = parseNoticeDays(
+    answers?.notice_period_days ?? answers?.notice_period_label ?? answers?.noticePeriod
+  );
+
+  if (maxNoticeDays !== null && candNoticeDays !== null && candNoticeDays > maxNoticeDays) {
+    reasons.push(`Notice period (${candNoticeDays} days) exceeds limit (${maxNoticeDays} days).`);
+  }
+
+  const workMode = String(job?.workMode || job?.workType || job?.locationType || '').toLowerCase();
+  const jobLoc = String(job?.location || job?.city || '').trim();
+  const isRemoteRole =
+    workMode.includes('remote') ||
+    /remote|anywhere|pan\s*india|all\s*india|work\s*from\s*home|wfh/i.test(jobLoc);
+  const openToRelocate = String(answers?.open_to_relocate || '').toLowerCase();
+  const candCity = String(answers?.current_location || '').trim().toLowerCase();
+
+  if (
+    !isRemoteRole &&
+    jobLoc &&
+    openToRelocate === 'no' &&
+    candCity &&
+    !jobLoc.toLowerCase().includes(candCity) &&
+    !candCity.includes(jobLoc.toLowerCase())
+  ) {
+    reasons.push(`Candidate declined onsite/relocation for ${jobLoc} (${answers.current_location}).`);
+  }
+
+  if (answers?.willing_ai_call === false) {
+    reasons.push('Candidate indicated they are not available for the AI screening call.');
+  }
+
+  return {
+    passed: reasons.length === 0,
+    disqualified: reasons.length > 0,
+    reasons,
+    budgetMaxLpa,
+    expectedCtcLpa,
+    maxNoticeDays,
+    candNoticeDays,
   };
 }
 
@@ -252,6 +429,54 @@ export async function resolveConsentStatus(db, candidate, candidateId) {
   };
 }
 
+export async function resolveCandidatePreScreen(db, candidate, candidateId, jobId) {
+  const cid = String(candidateId || candidate?.id || '').trim();
+  const jid = String(jobId || '').trim();
+
+  if (db && cid) {
+    try {
+      const snap = await db
+        .collection('ai_prescreens')
+        .where('candidate_id', '==', cid)
+        .limit(10)
+        .get();
+
+      if (!snap.empty) {
+        const docs = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() || {}) }))
+          .filter((d) => !jid || !d.job_id || d.job_id === jid)
+          .sort((a, b) => (b.submitted_at_ms || b.created_at_ms || 0) - (a.submitted_at_ms || a.created_at_ms || 0));
+
+        if (docs[0]) {
+          return {
+            token: docs[0].token || docs[0].id,
+            status: docs[0].status || 'sent',
+            answers: docs[0].answers || null,
+            disqualification_reasons: docs[0].disqualification_reasons || [],
+            submitted_at: docs[0].submitted_at || null,
+          };
+        }
+      }
+    } catch {
+      // Fallback gracefully to candidate profile metadata
+    }
+  }
+
+  const profileStatus = String(candidate?.preScreenStatus || '').toLowerCase();
+  const profileJobId = String(candidate?.preScreenJobId || '').trim();
+  if (profileStatus && (!jid || !profileJobId || profileJobId === jid)) {
+    return {
+      token: candidate?.preScreenToken || null,
+      status: profileStatus,
+      answers: candidate?.preScreenAnswers || null,
+      disqualification_reasons: candidate?.preScreenDisqualificationReasons || [],
+      submitted_at: candidate?.preScreenAt || null,
+    };
+  }
+
+  return null;
+}
+
 export async function validateCallEligibility({
   db,
   actor,
@@ -261,6 +486,8 @@ export async function validateCallEligibility({
   jobId,
   requestedMaxDuration,
   ignoreDuplicateCheck = false,
+  bypassMatchGate = false,
+  bypassPreScreenGate = false,
 }) {
   const policy = getScreeningPolicyConfig();
 
@@ -303,6 +530,58 @@ export async function validateCallEligibility({
 
   if (candidate.isBlocked || candidate.isBanned) {
     throw new HttpError(403, 'Blocked or banned candidates cannot be called.', 'CANDIDATE_BLOCKED');
+  }
+
+  const [teamSettings, preScreen] = await Promise.all([
+    getTeamScreeningSettings(db, actor?.teamId),
+    resolveCandidatePreScreen(db, candidate, candidateId, jobId),
+  ]);
+
+  const enrichedCandidate =
+    preScreen?.answers && !candidate?.preScreenAnswers
+      ? {
+          ...candidate,
+          preScreenStatus: preScreen.status,
+          preScreenAnswers: preScreen.answers,
+          currentCTC: candidate.currentCTC || preScreen.answers.current_ctc_lpa,
+          expectedCTC: candidate.expectedCTC || preScreen.answers.expected_ctc_lpa,
+          noticePeriod: candidate.noticePeriod || preScreen.answers.notice_period_label,
+          currentCity: candidate.currentCity || preScreen.answers.current_location,
+        }
+      : candidate;
+
+  const matchEval = computeResumeJdMatchScore(enrichedCandidate, job);
+  const preScreenStatus = String(preScreen?.status || '').toLowerCase();
+
+  // Block candidates explicitly disqualified by Notice Period, CTC Budget, or Location
+  if (preScreenStatus === 'disqualified') {
+    const reasonText =
+      (preScreen.disqualification_reasons || [])[0] ||
+      'Candidate failed pre-screening disqualifiers (CTC / Notice / Location).';
+    throw new HttpError(
+      403,
+      `Blocked to save cost — Pre-Screen Disqualified: ${reasonText}`,
+      'PRESCREEN_DISQUALIFIED'
+    );
+  }
+
+  // Optional strict workspace rule: require WhatsApp/Link Pre-Screen before dialing anyone
+  if (teamSettings.require_prescreen_before_call && preScreenStatus !== 'passed' && !bypassPreScreenGate) {
+    throw new HttpError(
+      403,
+      'Pre-Screen Required: Send the 30-sec WhatsApp / Link Pre-Screen to confirm Notice Period, CTC, and Location before calling.',
+      'PRESCREEN_REQUIRED'
+    );
+  }
+
+  // Auto-screen Resume Match threshold gate (skipped if pre-screen already passed or explicitly overridden)
+  const minMatch = Number(teamSettings.min_match_score || 0);
+  if (minMatch > 0 && matchEval.overallScore < minMatch && preScreenStatus !== 'passed' && !bypassMatchGate) {
+    throw new HttpError(
+      403,
+      `Auto-Screen Cost Guard: Resume JD match is ${matchEval.overallScore}% (below ${minMatch}% threshold). Send WhatsApp Pre-Screen link first or override threshold.`,
+      'LOW_MATCH_SCORE'
+    );
   }
 
   // Check duplicate / active calls
@@ -372,7 +651,10 @@ export async function validateCallEligibility({
 
   const maxDurationSeconds = Math.min(
     policy.maxDurationSeconds,
-    Math.max(120, Number(requestedMaxDuration) || policy.maxDurationSeconds)
+    Math.max(
+      120,
+      Number(requestedMaxDuration) || teamSettings.default_max_duration_seconds || policy.defaultMaxDurationSeconds
+    )
   );
 
   return {
@@ -382,6 +664,10 @@ export async function validateCallEligibility({
     policy,
     dailyCount,
     monthlyCount,
+    matchEval,
+    preScreen,
+    teamSettings,
+    enrichedCandidate,
   };
 }
 

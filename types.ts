@@ -461,6 +461,29 @@ export interface AiScreeningScorecard {
   scorer: 'bedrock_mantle' | 'deterministic_grounded' | 'not_evaluated';
 }
 
+export interface AiScreeningTeamSettings {
+  min_match_score: number;
+  require_prescreen_before_call: boolean;
+  default_max_duration_seconds: number;
+}
+
+export interface AiPreScreenSummary {
+  token: string | null;
+  status: 'sent' | 'passed' | 'disqualified' | string;
+  answers?: {
+    current_ctc_lpa?: string;
+    expected_ctc_lpa?: string;
+    notice_period_days?: number | null;
+    notice_period_label?: string;
+    current_location?: string;
+    open_to_relocate?: string;
+    preferred_language?: string;
+    willing_ai_call?: boolean;
+  } | null;
+  disqualification_reasons?: string[];
+  submitted_at?: string | null;
+}
+
 export interface AiScreeningRecord {
   id: string;
   candidate_id: string;
@@ -503,6 +526,8 @@ export interface AiScreeningRecord {
   recording_error?: string | null;
   consent_status: 'granted' | 'pending' | 'declined' | 'revoked';
   consent_record_id?: string | null;
+  match_score?: number | null;
+  prescreen_status?: string | null;
   recruiter_decision: AiScreeningRecruiterDecision | null;
   recruiter_notes: string;
   reviewed_by?: string | null;
