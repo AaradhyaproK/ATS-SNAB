@@ -544,8 +544,15 @@ export function buildSarvamAgentVariables({
     candidate_skills: (ctx.technical_skills || []).slice(0, 12).join(', ') || 'Not specified',
     candidate_projects:
       (ctx.projects || []).map((p) => p.name).slice(0, 3).join('; ').slice(0, 400) || 'Not specified',
-    preferred_language: preferredLanguage || 'English',
+    preferred_language:
+      preferredLanguage === 'Auto'
+        ? 'Ask candidate at call start (English, Hindi, or Marathi)'
+        : preferredLanguage || 'English',
     allowed_languages: 'English, Hindi, Marathi',
+    ask_language_first: 'true',
+    preferred_voice_gender: 'female',
+    language_check_prompt:
+      'Before starting the interview questions, ask politely: "Which language are you most comfortable speaking for this interview — English, Hindi, or Marathi?" Then switch to that language using a natural female voice for the entire screening.',
     max_duration_seconds: String(maxDurationSeconds || 420),
     screening_questions: formattedQuestions,
   };
@@ -820,7 +827,9 @@ export async function extractStructuredScreeningResult({
       salary_expectation: cleanStrOrNull(vars.salary_expectation),
       job_interest: cleanStrOrNull(vars.job_interest || vars.interest_level),
       joining_availability: cleanStrOrNull(vars.joining_availability || vars.notice_period_availability),
-      preferred_language: cleanStrOrNull(vars.preferred_language) || preferredLanguage || null,
+      preferred_language:
+        cleanStrOrNull(vars.preferred_language) ||
+        (preferredLanguage && preferredLanguage !== 'Auto' ? preferredLanguage : null),
       candidate_questions: toStringArray(vars.candidate_questions, 10),
       screening_summary:
         cleanStrOrNull(vars.call_summary) ||
@@ -956,7 +965,9 @@ STRICT ACCURACY RULES:
       salary_expectation: cleanStrOrNull(ea.salary_expectation),
       job_interest: cleanStrOrNull(ea.job_interest),
       joining_availability: cleanStrOrNull(ea.joining_availability),
-      preferred_language: cleanStrOrNull(ea.preferred_language) || preferredLanguage || null,
+      preferred_language:
+        cleanStrOrNull(ea.preferred_language) ||
+        (preferredLanguage && preferredLanguage !== 'Auto' ? preferredLanguage : null),
       candidate_questions: toStringArray(ea.candidate_questions, 10),
       screening_summary: String(ea.screening_summary || ss.candidate_experience_summary || '').trim(),
       follow_up_required: ea.follow_up_required !== undefined ? Boolean(ea.follow_up_required) : true,

@@ -5,8 +5,9 @@ import {
   AlertTriangle,
   ArrowUpDown,
   Award,
+  Briefcase,
   Check,
-  CheckCircle2,
+  ChevronDown,
   Clock,
   DollarSign,
   ExternalLink,
@@ -14,23 +15,38 @@ import {
   Loader2,
   Pause,
   PhoneCall,
+  PhoneOff,
   Play,
+  Plus,
   RefreshCw,
   Search,
   Share2,
   ShieldCheck,
+  Sparkles,
+  User,
   Volume2,
   X,
 } from 'lucide-react';
+import { collection, getDocs, limit, query, where } from 'firebase/firestore';
+import { db } from '../services/firebase';
+import { useAuth } from '../context/AuthContext';
 import {
   AiScreeningUsageResponse,
   createOrGetAiScreeningShareToken,
   fetchAiScreeningRecordingBlobUrl,
   getAiScreeningRecordingSignedUrl,
   getAiScreeningUsage,
+  previewAiVoiceScreening,
+  recordDocumentedAiConsent,
+  ScreeningPreviewResponse,
+  startAiVoiceScreeningCall,
   submitAiScreeningReview,
 } from '../services/aiScreeningService';
-import type { AiScreeningRecord, AiScreeningRecruiterDecision } from '../types';
+import type {
+  AiScreeningLanguage,
+  AiScreeningRecord,
+  AiScreeningRecruiterDecision,
+} from '../types';
 import { useMessageBox } from '../components/MessageBox';
 
 function formatMinutes(seconds = 0) {
@@ -48,7 +64,10 @@ function formatCallDuration(seconds = 0) {
 
 function displayCallLanguage(call: AiScreeningRecord) {
   const det = String(call.detected_language || '').trim();
-  if (det && det.toLowerCase() !== 'unknown') return det;
+  if (det && det.toLowerCase() !== 'unknown' && det.toLowerCase() !== 'auto') return det;
+  const extLang = String(call.extracted_answers_json?.preferred_language || '').trim();
+  if (extLang && extLang.toLowerCase() !== 'auto') return extLang;
+  if (call.language === 'Auto') return 'Multilingual (Auto)';
   return call.language || 'English';
 }
 
@@ -62,8 +81,26 @@ type SortOption =
 
 type ScoreFilterOption = 'all' | 'strong' | 'promising' | 'low' | 'not_evaluated';
 
+interface PickerJobOption {
+  id: string;
+  code: string;
+  title: string;
+  company: string;
+  source: 'job' | 'interview';
+}
+
+interface PickerCandidateOption {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  experienceYears: string;
+  appliedJobIds: string[];
+}
+
 export const RecruiterAiScreeningUsage: React.FC = () => {
   const navigate = useNavigate();
+  const { user, userProfile } = useAuth();
   const messageBox = useMessageBox();
   const searchInputId = useId();
   const statusFilterId = useId();
@@ -71,6 +108,16 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const decisionFilterId = useId();
   const sortSelectId = useId();
   const miniScrubberId = useId();
+  const callDialogTitleId = useId();
+  const callJobSelectId = useId();
+  const callJobListboxId = useId();
+  const callCandSelectId = useId();
+  const callCandListboxId = useId();
+  const callLangSelectId = useId();
+  const callDurSelectId = useId();
+  const callDialogRef = useRef<HTMLDialogElement | null>(null);
+  const jobPickerWrapRef = useRef<HTMLDivElement | null>(null);
+  const candPickerWrapRef = useRef<HTMLDivElement | null>(null);
 
   const [usage, setUsage] = useState<AiScreeningUsageResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -89,6 +136,27 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const [duration, setDuration] = useState<number>(0);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
   const [audioError, setAudioError] = useState<string>('');
+
+  // Quick Initiate Call modal state
+  const [directoryLoading, setDirectoryLoading] = useState<boolean>(false);
+  const [directoryLoaded, setDirectoryLoaded] = useState<boolean>(false);
+  const [pickerJobs, setPickerJobs] = useState<PickerJobOption[]>([]);
+  const [pickerCandidates, setPickerCandidates] = useState<PickerCandidateOption[]>([]);
+  const [selectedJobId, setSelectedJobId] = useState<string>('');
+  const [jobSearchTerm, setJobSearchTerm] = useState<string>('');
+  const [jobDropdownOpen, setJobDropdownOpen] = useState<boolean>(false);
+  const [jobActiveIdx, setJobActiveIdx] = useState<number>(0);
+  const [candidateSearchTerm, setCandidateSearchTerm] = useState<string>('');
+  const [candDropdownOpen, setCandDropdownOpen] = useState<boolean>(false);
+  const [candActiveIdx, setCandActiveIdx] = useState<number>(0);
+  const [selectedCandidateId, setSelectedCandidateId] = useState<string>('');
+  const [callLanguage, setCallLanguage] = useState<AiScreeningLanguage>('Auto');
+  const [callMaxDuration, setCallMaxDuration] = useState<number>(420);
+  const [previewData, setPreviewData] = useState<ScreeningPreviewResponse | null>(null);
+  const [previewLoading, setPreviewLoading] = useState<boolean>(false);
+  const [callModalError, setCallModalError] = useState<string>('');
+  const [placingCall, setPlacingCall] = useState<boolean>(false);
+  const [grantingConsent, setGrantingConsent] = useState<boolean>(false);
 
   // Search, Filter & Sort state
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -416,6 +484,323 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     setAudioError('');
   };
 
+  const loadJobsAndCandidates = async () => {
+    if (!user?.uid) return;
+    setDirectoryLoading(true);
+    setCallModalError('');
+    try {
+      const isAdmin = userProfile?.role === 'admin';
+      const primaryUid =
+        (userProfile as any)?.parentRecruiterId ||
+        (userProfile as any)?.teamId ||
+        user.uid;
+
+      const jobMap = new Map<string, PickerJobOption>();
+      const candMap = new Map<string, PickerCandidateOption>();
+
+      const addJobSnap = (snap: any, source: 'job' | 'interview') => {
+        (snap?.docs || []).forEach((d: any) => {
+          const data = d.data() || {};
+          const title = String(data.title || data.jobTitle || data.role || '').trim();
+          if (!title) return;
+          if (!jobMap.has(d.id)) {
+            jobMap.set(d.id, {
+              id: d.id,
+              code: String(data.jobNo || data.accessCode || data.jobCode || '').trim(),
+              title,
+              company: String(data.company || data.companyName || '').trim(),
+              source,
+            });
+          }
+        });
+      };
+
+      const addDumpSnap = (snap: any) => {
+        (snap?.docs || []).forEach((d: any) => {
+          const data = d.data() || {};
+          const profile = data.profile || {};
+          const name = String(data.name || profile.name || '').trim();
+          const email = String(data.email || profile.email || '').trim().toLowerCase();
+          const phone = String(data.phone || profile.phone || data.phoneNumber || '').trim();
+          if (!name && !phone) return;
+          const expRaw = data.experienceYears ?? profile.experienceYears ?? '';
+          candMap.set(d.id, {
+            id: d.id,
+            name: name || 'Candidate',
+            email,
+            phone,
+            experienceYears: expRaw !== '' && expRaw !== null && expRaw !== undefined ? `${expRaw}y` : '',
+            appliedJobIds: Array.isArray(data.appliedJobs) ? data.appliedJobs : [],
+          });
+        });
+      };
+
+      const addAppSnap = (snap: any) => {
+        (snap?.docs || []).forEach((d: any) => {
+          const data = d.data() || {};
+          const det = data.candidateDetails || {};
+          const name = String(data.candidateName || det.name || '').trim();
+          const email = String(data.candidateEmail || det.email || '').trim().toLowerCase();
+          const phone = String(data.candidatePhone || det.phone || '').trim();
+          const jId = String(data.jobId || data.interviewId || '').trim();
+          if (!name && !phone) return;
+          const existingByEmail = email
+            ? Array.from(candMap.values()).find((c) => c.email && c.email === email)
+            : null;
+          if (existingByEmail) {
+            if (jId && !existingByEmail.appliedJobIds.includes(jId)) {
+              existingByEmail.appliedJobIds.push(jId);
+            }
+            if (!existingByEmail.phone && phone) existingByEmail.phone = phone;
+            return;
+          }
+          candMap.set(d.id, {
+            id: d.id,
+            name: name || 'Applicant',
+            email,
+            phone,
+            experienceYears: det.experienceYears ? `${det.experienceYears}y` : '',
+            appliedJobIds: jId ? [jId] : [],
+          });
+        });
+      };
+
+      const safeGet = (q: any) => getDocs(q).catch(() => ({ docs: [] }));
+
+      if (isAdmin) {
+        const [jobsS, intS, dumpS, appS] = await Promise.all([
+          safeGet(query(collection(db, 'jobs'), limit(100))),
+          safeGet(query(collection(db, 'interviews'), limit(100))),
+          safeGet(query(collection(db, 'resumeDumpCandidates'), limit(150))),
+          safeGet(query(collection(db, 'candidateApplications'), limit(150))),
+        ]);
+        addJobSnap(jobsS, 'job');
+        addJobSnap(intS, 'interview');
+        addDumpSnap(dumpS);
+        addAppSnap(appS);
+      } else {
+        const queries: Promise<void>[] = [
+          safeGet(query(collection(db, 'jobs'), where('teamId', '==', primaryUid), limit(80))).then((s) =>
+            addJobSnap(s, 'job')
+          ),
+          safeGet(query(collection(db, 'jobs'), where('recruiterUID', '==', primaryUid), limit(80))).then((s) =>
+            addJobSnap(s, 'job')
+          ),
+          safeGet(query(collection(db, 'interviews'), where('teamId', '==', primaryUid), limit(80))).then((s) =>
+            addJobSnap(s, 'interview')
+          ),
+          safeGet(query(collection(db, 'interviews'), where('recruiterUID', '==', primaryUid), limit(80))).then((s) =>
+            addJobSnap(s, 'interview')
+          ),
+          safeGet(query(collection(db, 'resumeDumpCandidates'), where('teamId', '==', primaryUid), limit(120))).then(
+            addDumpSnap
+          ),
+          safeGet(query(collection(db, 'resumeDumpCandidates'), where('recruiterUID', '==', primaryUid), limit(120))).then(
+            addDumpSnap
+          ),
+          safeGet(query(collection(db, 'candidateApplications'), where('teamId', '==', primaryUid), limit(120))).then(
+            addAppSnap
+          ),
+          safeGet(query(collection(db, 'candidateApplications'), where('recruiterUID', '==', primaryUid), limit(120))).then(
+            addAppSnap
+          ),
+        ];
+
+        if (user.uid !== primaryUid) {
+          queries.push(
+            safeGet(query(collection(db, 'jobs'), where('recruiterUID', '==', user.uid), limit(80))).then((s) =>
+              addJobSnap(s, 'job')
+            ),
+            safeGet(
+              query(collection(db, 'resumeDumpCandidates'), where('recruiterUID', '==', user.uid), limit(120))
+            ).then(addDumpSnap)
+          );
+        }
+
+        await Promise.all(queries);
+      }
+
+      const jobsList = Array.from(jobMap.values()).sort((a, b) => a.title.localeCompare(b.title));
+      const candsList = Array.from(candMap.values()).sort((a, b) => a.name.localeCompare(b.name));
+
+      setPickerJobs(jobsList);
+      setPickerCandidates(candsList);
+      if (jobsList.length > 0 && !selectedJobId) {
+        setSelectedJobId(jobsList[0].id);
+        setJobSearchTerm(jobsList[0].title);
+      }
+      if (candsList.length > 0 && !selectedCandidateId) {
+        setSelectedCandidateId(candsList[0].id);
+        setCandidateSearchTerm(candsList[0].name);
+      }
+      setDirectoryLoaded(true);
+    } catch (err: any) {
+      setCallModalError(err?.message || 'Unable to load jobs and candidates.');
+    } finally {
+      setDirectoryLoading(false);
+    }
+  };
+
+  const selectedJobObj = useMemo(
+    () => pickerJobs.find((j) => j.id === selectedJobId) || null,
+    [pickerJobs, selectedJobId]
+  );
+
+  const filteredPickerJobs = useMemo(() => {
+    const rawQ = jobSearchTerm.trim().toLowerCase();
+    // Show full list when input equals the currently selected job title
+    const effectiveQ =
+      selectedJobObj && rawQ === selectedJobObj.title.toLowerCase() ? '' : rawQ;
+    if (!effectiveQ) return pickerJobs;
+    return pickerJobs
+      .filter((j) => {
+        const hay = `${j.id} ${j.code} ${j.title} ${j.company} ${j.source}`.toLowerCase();
+        return hay.includes(effectiveQ);
+      })
+      .sort((a, b) => {
+        const aIdMatch =
+          a.id.toLowerCase().startsWith(effectiveQ) || a.code.toLowerCase().startsWith(effectiveQ)
+            ? 0
+            : 1;
+        const bIdMatch =
+          b.id.toLowerCase().startsWith(effectiveQ) || b.code.toLowerCase().startsWith(effectiveQ)
+            ? 0
+            : 1;
+        return aIdMatch - bIdMatch || a.title.localeCompare(b.title);
+      });
+  }, [pickerJobs, jobSearchTerm, selectedJobObj]);
+
+  const selectedCandidateObj = useMemo(
+    () => pickerCandidates.find((c) => c.id === selectedCandidateId) || null,
+    [pickerCandidates, selectedCandidateId]
+  );
+
+  const filteredPickerCandidates = useMemo(() => {
+    const rawQ = candidateSearchTerm.trim().toLowerCase();
+    const effectiveQ =
+      selectedCandidateObj && rawQ === selectedCandidateObj.name.toLowerCase() ? '' : rawQ;
+    const list = pickerCandidates.filter((c) => {
+      if (!effectiveQ) return true;
+      return (
+        c.id.toLowerCase().includes(effectiveQ) ||
+        c.name.toLowerCase().includes(effectiveQ) ||
+        c.phone.toLowerCase().includes(effectiveQ) ||
+        c.email.toLowerCase().includes(effectiveQ)
+      );
+    });
+    return [...list].sort((a, b) => {
+      if (effectiveQ) {
+        const aId = a.id.toLowerCase().startsWith(effectiveQ) ? 0 : 1;
+        const bId = b.id.toLowerCase().startsWith(effectiveQ) ? 0 : 1;
+        if (aId !== bId) return aId - bId;
+      }
+      if (selectedJobId) {
+        const aMatch = a.appliedJobIds.includes(selectedJobId) ? 0 : 1;
+        const bMatch = b.appliedJobIds.includes(selectedJobId) ? 0 : 1;
+        if (aMatch !== bMatch) return aMatch - bMatch;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }, [pickerCandidates, candidateSearchTerm, selectedJobId, selectedCandidateObj]);
+
+  const handleSelectJobOption = (job: PickerJobOption) => {
+    setSelectedJobId(job.id);
+    setJobSearchTerm(job.title);
+    setJobDropdownOpen(false);
+    setPreviewData(null);
+  };
+
+  const handleSelectCandidateOption = (cand: PickerCandidateOption) => {
+    setSelectedCandidateId(cand.id);
+    setCandidateSearchTerm(cand.name);
+    setCandDropdownOpen(false);
+    setPreviewData(null);
+  };
+
+  const handleOpenCallModal = () => {
+    setPreviewData(null);
+    setCallModalError('');
+    setJobDropdownOpen(false);
+    setCandDropdownOpen(false);
+    callDialogRef.current?.showModal();
+    if (!directoryLoaded) {
+      loadJobsAndCandidates();
+    }
+  };
+
+  const handlePreviewCallFromModal = async () => {
+    if (!selectedJobId || !selectedCandidateId) {
+      setCallModalError('Please select both a job and a candidate.');
+      return;
+    }
+    setPreviewLoading(true);
+    setCallModalError('');
+    try {
+      const res = await previewAiVoiceScreening({
+        candidateId: selectedCandidateId,
+        jobId: selectedJobId,
+        candidateEmail: selectedCandidateObj?.email || undefined,
+        language: callLanguage,
+        maxDurationSeconds: callMaxDuration,
+      });
+      setPreviewData(res);
+    } catch (err: any) {
+      setCallModalError(err?.message || 'Failed to prepare screening preview.');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const handleGrantConsentFromModal = async () => {
+    if (!selectedCandidateId) return;
+    setGrantingConsent(true);
+    setCallModalError('');
+    try {
+      await recordDocumentedAiConsent({
+        candidateId: selectedCandidateId,
+        jobId: selectedJobId || undefined,
+        candidateEmail: selectedCandidateObj?.email || undefined,
+        method: 'recruiter_documented_consent',
+        note: 'Documented by recruiter from AI Voice Screening console before placing call.',
+      });
+      messageBox.showSuccess('Candidate call & recording consent logged.');
+      await handlePreviewCallFromModal();
+    } catch (err: any) {
+      setCallModalError(err?.message || 'Failed to record consent.');
+    } finally {
+      setGrantingConsent(false);
+    }
+  };
+
+  const handleConfirmPlaceCall = async () => {
+    if (!previewData || !selectedJobId || !selectedCandidateId) return;
+    setPlacingCall(true);
+    setCallModalError('');
+    try {
+      const res = await startAiVoiceScreeningCall({
+        candidateId: selectedCandidateId,
+        jobId: selectedJobId,
+        candidateEmail: selectedCandidateObj?.email || undefined,
+        language: callLanguage,
+        maxDurationSeconds: callMaxDuration,
+        questions: previewData.questions,
+      });
+      callDialogRef.current?.close();
+      setPreviewData(null);
+      messageBox.showSuccess(
+        `AI Voice Screening call placed to ${selectedCandidateObj?.name || 'candidate'}.`
+      );
+      await loadUsage();
+      if (res?.screening?.id) {
+        navigate(`/recruiter/ai-screening/${res.screening.id}`);
+      }
+    } catch (err: any) {
+      setCallModalError(err?.message || 'Unable to place outbound AI screening call.');
+    } finally {
+      setPlacingCall(false);
+    }
+  };
+
   const dailyPct = usage
     ? Math.min(
         100,
@@ -451,43 +836,49 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={loadUsage}
-            disabled={loading}
-            className="inline-flex items-center gap-2 h-9 px-4 rounded-xl bg-[#111215] text-white text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer shrink-0"
-          >
-            <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
-            <span>Refresh Usage</span>
-          </button>
+          <div className="flex flex-col items-start sm:items-end gap-1.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleOpenCallModal}
+                disabled={usage ? !usage.sarvamConfigured : false}
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-extrabold hover:brightness-95 disabled:opacity-50 cursor-pointer"
+              >
+                <Plus size={14} />
+                <span>Start Screening Call</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={loadUsage}
+                disabled={loading}
+                className="inline-flex items-center gap-2 h-9 px-4 rounded-xl bg-[#111215] text-white text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+                <span>Refresh Usage</span>
+              </button>
+            </div>
+
+            {usage?.sarvamConfigured && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[11px]">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                <span>Connected</span>
+              </span>
+            )}
+          </div>
         </div>
 
-        {/* Sarvam Configuration Banner */}
+        {/* Missing configuration warning */}
         {usage && !usage.sarvamConfigured && (
           <div className="p-4 rounded-2xl border border-amber-300 bg-amber-50 text-amber-900 flex items-start gap-3 text-xs">
             <AlertTriangle size={18} className="shrink-0 mt-0.5 text-amber-600" />
             <div className="space-y-1">
-              <p className="font-bold">Sarvam Voice Agents Server Configuration Incomplete</p>
+              <p className="font-bold">AI Voice Server Configuration Incomplete</p>
               <p>
                 Add these environment variables on the server to enable live outbound calls:{' '}
                 <span className="font-mono font-semibold">{usage.missingSarvamKeys.join(', ')}</span>
               </p>
             </div>
-          </div>
-        )}
-
-        {usage && usage.sarvamConfigured && (
-          <div className="p-3.5 rounded-2xl border border-emerald-200 bg-emerald-50 text-emerald-900 flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 size={16} className="text-emerald-600" />
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-xs">
-                <span className="h-2 w-2 rounded-full bg-emerald-600" />
-                Connected
-              </span>
-            </div>
-            <span className="text-[11px] font-mono text-emerald-700">
-              Max call: {Math.round(usage.limits.maxDurationSeconds / 60)}m • Duplicate guard: {usage.limits.duplicateWindowMinutes}m • Retention: {usage.limits.retentionDays}d
-            </span>
           </div>
         )}
 
@@ -564,21 +955,6 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                 <p className="text-[11px] text-[#73766C]">
                   Total connected time: {formatMinutes(usage.monthly.total_duration_seconds)}
                 </p>
-              </div>
-            </div>
-
-            {/* Guardrails Summary */}
-            <div className="rounded-2xl border border-[#E4E7DC] bg-white p-5 flex flex-wrap items-center justify-between gap-4 text-xs shadow-2xs">
-              <div className="flex items-center gap-2 font-bold text-[#111215]">
-                <ShieldCheck size={16} className="text-emerald-600" />
-                <span>Active Cost &amp; Safety Guardrails</span>
-              </div>
-              <div className="flex flex-wrap gap-3 text-[11px] text-[#575A51]">
-                <span>• Explicit Recruiter Confirmation Required</span>
-                <span>• Documented Candidate Consent Enforced</span>
-                <span>• {usage.limits.duplicateWindowMinutes}-Min Duplicate Call Lock</span>
-                <span>• Max {usage.limits.maxRecordingRetries} Recording Retries</span>
-                <span>• {usage.limits.retentionDays}-Day Recording Retention</span>
               </div>
             </div>
 
@@ -895,25 +1271,25 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                       ? `Pause recording for ${call.candidate_name}`
                                       : `Play recording for ${call.candidate_name}`
                                   }
-                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold cursor-pointer transition-colors disabled:opacity-50 ${
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold leading-tight cursor-pointer transition-colors disabled:opacity-50 ${
                                     playingCall?.id === call.id && isPlaying
                                       ? 'bg-[#111215] text-[#D4F82C] border-[#111215]'
                                       : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
                                   }`}
                                 >
                                   {audioLoadingId === call.id ? (
-                                    <Loader2 size={11} className="animate-spin" />
+                                    <Loader2 size={10} className="animate-spin" />
                                   ) : playingCall?.id === call.id && isPlaying ? (
-                                    <Pause size={11} />
+                                    <Pause size={10} />
                                   ) : (
-                                    <Play size={11} className="ml-0.5" />
+                                    <Play size={10} className="ml-0.5" />
                                   )}
                                   <span>
                                     {audioLoadingId === call.id
-                                      ? 'Loading...'
+                                      ? 'Loading'
                                       : playingCall?.id === call.id && isPlaying
                                         ? `Pause (${formatCallDuration(currentTime)})`
-                                        : 'Play Audio'}
+                                        : 'Play'}
                                   </span>
                                 </button>
                               ) : (
@@ -928,7 +1304,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                 value={call.recruiter_decision || ''}
                                 disabled={savingDecisionId === call.id}
                                 onChange={(e) => handleDecisionChange(call, e.target.value)}
-                                className="h-8 px-2 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] text-[11px] font-bold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer disabled:opacity-50"
+                                className="h-7 px-1.5 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] text-[10px] font-bold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer disabled:opacity-50"
                               >
                                 <option value="">Pending</option>
                                 <option value="Shortlist">Shortlist</option>
@@ -941,24 +1317,24 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                               ₹{Number(call.estimated_cost_inr || 0).toFixed(2)}
                             </td>
                             <td className="px-4 py-3 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
+                              <div className="inline-flex items-center justify-end gap-1">
                                 <button
                                   type="button"
                                   onClick={(e) => handleCopyCallShareLink(e, call)}
                                   title="Copy public read-only report link"
                                   aria-label={`Copy shareable report link for ${call.candidate_name}`}
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-[#E4E7DC] bg-white hover:bg-[#F0F2EB] text-[#111215] text-[11px] font-bold cursor-pointer"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#E4E7DC] bg-white hover:bg-[#F0F2EB] text-[#111215] text-[10px] font-bold cursor-pointer"
                                 >
-                                  {isCopied ? <Check size={11} className="text-emerald-700" /> : <Share2 size={11} />}
+                                  {isCopied ? <Check size={10} className="text-emerald-700" /> : <Share2 size={10} />}
                                   <span>{isCopied ? 'Copied' : 'Share'}</span>
                                 </button>
                                 <Link
                                   to={`/recruiter/ai-screening/${call.id}`}
                                   onClick={(e) => e.stopPropagation()}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[11px] font-bold"
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[10px] font-bold"
                                 >
-                                  <span>Open Report</span>
-                                  <ExternalLink size={11} />
+                                  <span>Report</span>
+                                  <ExternalLink size={10} />
                                 </Link>
                               </div>
                             </td>
@@ -973,6 +1349,544 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
           </>
         ) : null}
       </div>
+
+      {/* Native <dialog> for Selecting Job & Candidate and Placing Call */}
+      <dialog
+        ref={callDialogRef}
+        aria-labelledby={callDialogTitleId}
+        onClose={() => {
+          setCallModalError('');
+        }}
+        className="m-auto w-full max-w-2xl rounded-2xl border border-[#E4E7DC] bg-white text-[#111215] p-0 shadow-2xl overflow-hidden"
+      >
+        <div className="flex flex-col max-h-[88vh]">
+          <div className="px-5 py-4 border-b border-[#E4E7DC] bg-[#F8F9F5] flex items-center justify-between gap-3">
+            <div>
+              <h1 id={callDialogTitleId} className="text-base font-black flex items-center gap-2">
+                <PhoneCall size={16} className="text-emerald-700" />
+                <span>Start AI Screening Call</span>
+              </h1>
+              <p className="text-xs text-[#575A51] mt-0.5">
+                Select a job and candidate, preview AI screening questions, and place an outbound voice call.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => callDialogRef.current?.close()}
+              aria-label="Close start screening call modal"
+              className="size-8 rounded-lg border border-[#E4E7DC] bg-white flex items-center justify-center text-[#575A51] hover:text-[#111215] cursor-pointer"
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          <div className="flex-1 min-h-[340px] overflow-y-auto p-5 space-y-4 text-xs">
+            {directoryLoading ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-[#575A51]">
+                <Loader2 size={16} className="animate-spin text-emerald-600" />
+                <span>Loading your jobs and candidates...</span>
+              </div>
+            ) : (
+              <>
+                {/* Searchable Combobox Selectors (Search by Title/Name or ID) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {/* Job / Interview Role Autocomplete Combobox */}
+                  <div
+                    ref={jobPickerWrapRef}
+                    className="relative"
+                    onBlur={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                        setJobDropdownOpen(false);
+                      }
+                    }}
+                  >
+                    <label
+                      htmlFor={callJobSelectId}
+                      className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                    >
+                      Select Job / Interview Role ({pickerJobs.length})
+                    </label>
+                    <div className="relative flex items-center">
+                      <Briefcase
+                        size={13}
+                        className="absolute left-3 text-emerald-700 pointer-events-none"
+                      />
+                      <input
+                        id={callJobSelectId}
+                        type="text"
+                        role="combobox"
+                        aria-autocomplete="list"
+                        aria-expanded={jobDropdownOpen}
+                        aria-controls={callJobListboxId}
+                        aria-activedescendant={
+                          jobDropdownOpen && filteredPickerJobs[jobActiveIdx]
+                            ? `${callJobListboxId}-${filteredPickerJobs[jobActiveIdx].id}`
+                            : undefined
+                        }
+                        value={jobSearchTerm}
+                        onFocus={() => {
+                          setJobDropdownOpen(true);
+                          setCandDropdownOpen(false);
+                          setJobActiveIdx(0);
+                        }}
+                        onChange={(e) => {
+                          setJobSearchTerm(e.target.value);
+                          setJobDropdownOpen(true);
+                          setJobActiveIdx(0);
+                          if (!e.target.value.trim()) {
+                            setSelectedJobId('');
+                            setPreviewData(null);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (!jobDropdownOpen && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+                            setJobDropdownOpen(true);
+                            return;
+                          }
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setJobActiveIdx((idx) =>
+                              Math.min(Math.max(0, filteredPickerJobs.length - 1), idx + 1)
+                            );
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setJobActiveIdx((idx) => Math.max(0, idx - 1));
+                          } else if (e.key === 'Enter' && jobDropdownOpen && filteredPickerJobs[jobActiveIdx]) {
+                            e.preventDefault();
+                            handleSelectJobOption(filteredPickerJobs[jobActiveIdx]);
+                          } else if (e.key === 'Escape') {
+                            setJobDropdownOpen(false);
+                          }
+                        }}
+                        placeholder="Type job title, company, or Job ID..."
+                        className="w-full h-10 pl-8 pr-14 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 focus:bg-white"
+                      />
+                      <div className="absolute right-2 flex items-center gap-1">
+                        {jobSearchTerm && (
+                          <button
+                            type="button"
+                            aria-label="Clear selected job"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              setSelectedJobId('');
+                              setJobSearchTerm('');
+                              setPreviewData(null);
+                              setJobDropdownOpen(true);
+                            }}
+                            className="p-1 rounded-md text-[#575A51] hover:text-[#111215] hover:bg-[#E4E7DC]/50 cursor-pointer"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Toggle job suggestions"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setJobDropdownOpen((o) => !o)}
+                          className="p-1 rounded-md text-[#575A51] hover:text-[#111215] cursor-pointer"
+                        >
+                          <ChevronDown size={13} className={jobDropdownOpen ? 'rotate-180 transition-transform' : 'transition-transform'} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {selectedJobObj && (
+                      <div className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
+                        <span className="font-bold truncate">
+                          {selectedJobObj.title}
+                          {selectedJobObj.company ? ` · ${selectedJobObj.company}` : ''}
+                        </span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 shrink-0">
+                          ID: {selectedJobObj.code || selectedJobObj.id}
+                        </span>
+                      </div>
+                    )}
+
+                    {jobDropdownOpen && (
+                      <ul
+                        id={callJobListboxId}
+                        role="listbox"
+                        aria-label="Job and interview role suggestions"
+                        className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-xl border border-[#E4E7DC] bg-white shadow-xl divide-y divide-[#F0F2EB]"
+                      >
+                        {filteredPickerJobs.length === 0 ? (
+                          <li className="px-3 py-3 text-center text-[11px] text-[#575A51]">
+                            No matching jobs or job IDs found.
+                          </li>
+                        ) : (
+                          filteredPickerJobs.map((j, idx) => {
+                            const isSelected = j.id === selectedJobId;
+                            const isActive = idx === jobActiveIdx;
+                            return (
+                              <li
+                                key={j.id}
+                                id={`${callJobListboxId}-${j.id}`}
+                                role="option"
+                                aria-selected={isSelected}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  handleSelectJobOption(j);
+                                }}
+                                onMouseEnter={() => setJobActiveIdx(idx)}
+                                className={`px-3 py-2 cursor-pointer transition-colors ${
+                                  isSelected
+                                    ? 'bg-emerald-50 text-emerald-950'
+                                    : isActive
+                                      ? 'bg-[#F8F9F5]'
+                                      : 'hover:bg-[#F8F9F5]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-xs text-[#111215] truncate">
+                                    {j.title}
+                                  </span>
+                                  <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-[#F1F3EB] text-[#575A51] shrink-0">
+                                    {j.source}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2 mt-0.5 text-[10px] text-[#575A51]">
+                                  <span className="truncate">{j.company || 'Company N/A'}</span>
+                                  <span className="font-mono shrink-0">
+                                    ID: {j.code ? `${j.code} / ` : ''}{j.id}
+                                  </span>
+                                </div>
+                              </li>
+                            );
+                          })
+                        )}
+                      </ul>
+                    )}
+                  </div>
+
+                  {/* Candidate Autocomplete Combobox */}
+                  <div
+                    ref={candPickerWrapRef}
+                    className="relative"
+                    onBlur={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                        setCandDropdownOpen(false);
+                      }
+                    }}
+                  >
+                    <label
+                      htmlFor={callCandSelectId}
+                      className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                    >
+                      Select Candidate ({pickerCandidates.length})
+                    </label>
+                    <div className="relative flex items-center">
+                      <User
+                        size={13}
+                        className="absolute left-3 text-emerald-700 pointer-events-none"
+                      />
+                      <input
+                        id={callCandSelectId}
+                        type="text"
+                        role="combobox"
+                        aria-autocomplete="list"
+                        aria-expanded={candDropdownOpen}
+                        aria-controls={callCandListboxId}
+                        aria-activedescendant={
+                          candDropdownOpen && filteredPickerCandidates[candActiveIdx]
+                            ? `${callCandListboxId}-${filteredPickerCandidates[candActiveIdx].id}`
+                            : undefined
+                        }
+                        value={candidateSearchTerm}
+                        onFocus={() => {
+                          setCandDropdownOpen(true);
+                          setJobDropdownOpen(false);
+                          setCandActiveIdx(0);
+                        }}
+                        onChange={(e) => {
+                          setCandidateSearchTerm(e.target.value);
+                          setCandDropdownOpen(true);
+                          setCandActiveIdx(0);
+                          if (!e.target.value.trim()) {
+                            setSelectedCandidateId('');
+                            setPreviewData(null);
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (!candDropdownOpen && (e.key === 'ArrowDown' || e.key === 'Enter')) {
+                            setCandDropdownOpen(true);
+                            return;
+                          }
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setCandActiveIdx((idx) =>
+                              Math.min(Math.max(0, filteredPickerCandidates.length - 1), idx + 1)
+                            );
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setCandActiveIdx((idx) => Math.max(0, idx - 1));
+                          } else if (
+                            e.key === 'Enter' &&
+                            candDropdownOpen &&
+                            filteredPickerCandidates[candActiveIdx]
+                          ) {
+                            e.preventDefault();
+                            handleSelectCandidateOption(filteredPickerCandidates[candActiveIdx]);
+                          } else if (e.key === 'Escape') {
+                            setCandDropdownOpen(false);
+                          }
+                        }}
+                        placeholder="Type name, phone, email, or Candidate ID..."
+                        className="w-full h-10 pl-8 pr-14 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 focus:bg-white"
+                      />
+                      <div className="absolute right-2 flex items-center gap-1">
+                        {candidateSearchTerm && (
+                          <button
+                            type="button"
+                            aria-label="Clear selected candidate"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => {
+                              setSelectedCandidateId('');
+                              setCandidateSearchTerm('');
+                              setPreviewData(null);
+                              setCandDropdownOpen(true);
+                            }}
+                            className="p-1 rounded-md text-[#575A51] hover:text-[#111215] hover:bg-[#E4E7DC]/50 cursor-pointer"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Toggle candidate suggestions"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => setCandDropdownOpen((o) => !o)}
+                          className="p-1 rounded-md text-[#575A51] hover:text-[#111215] cursor-pointer"
+                        >
+                          <ChevronDown size={13} className={candDropdownOpen ? 'rotate-180 transition-transform' : 'transition-transform'} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {selectedCandidateObj && (
+                      <div className="mt-1.5 flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
+                        <span className="font-bold truncate">
+                          {selectedCandidateObj.name}
+                          {selectedCandidateObj.phone ? ` · ${selectedCandidateObj.phone}` : ' · No phone'}
+                        </span>
+                        <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-emerald-800 shrink-0 max-w-[140px] truncate">
+                          ID: {selectedCandidateObj.id}
+                        </span>
+                      </div>
+                    )}
+
+                    {candDropdownOpen && (
+                      <ul
+                        id={callCandListboxId}
+                        role="listbox"
+                        aria-label="Candidate suggestions"
+                        className="absolute left-0 right-0 z-30 mt-1 max-h-56 overflow-y-auto rounded-xl border border-[#E4E7DC] bg-white shadow-xl divide-y divide-[#F0F2EB]"
+                      >
+                        {filteredPickerCandidates.length === 0 ? (
+                          <li className="px-3 py-3 text-center text-[11px] text-[#575A51]">
+                            No matching candidates or IDs found.
+                          </li>
+                        ) : (
+                          filteredPickerCandidates.map((c, idx) => {
+                            const applied = Boolean(selectedJobId && c.appliedJobIds.includes(selectedJobId));
+                            const isSelected = c.id === selectedCandidateId;
+                            const isActive = idx === candActiveIdx;
+                            return (
+                              <li
+                                key={c.id}
+                                id={`${callCandListboxId}-${c.id}`}
+                                role="option"
+                                aria-selected={isSelected}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  handleSelectCandidateOption(c);
+                                }}
+                                onMouseEnter={() => setCandActiveIdx(idx)}
+                                className={`px-3 py-2 cursor-pointer transition-colors ${
+                                  isSelected
+                                    ? 'bg-emerald-50 text-emerald-950'
+                                    : isActive
+                                      ? 'bg-[#F8F9F5]'
+                                      : 'hover:bg-[#F8F9F5]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-xs text-[#111215] truncate">
+                                    {c.name}
+                                  </span>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {applied && (
+                                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#D4F82C] text-[#111215]">
+                                        Applied
+                                      </span>
+                                    )}
+                                    {c.experienceYears && (
+                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#F1F3EB] text-[#575A51]">
+                                        {c.experienceYears}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="flex items-center justify-between gap-2 mt-0.5 text-[10px] text-[#575A51]">
+                                  <span className="truncate font-mono">
+                                    {c.phone || 'No phone'}{c.email ? ` • ${c.email}` : ''}
+                                  </span>
+                                  <span className="font-mono shrink-0 max-w-[120px] truncate">
+                                    ID: {c.id}
+                                  </span>
+                                </div>
+                              </li>
+                            );
+                          })
+                        )}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor={callLangSelectId}
+                      className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                    >
+                      Call Language
+                    </label>
+                    <select
+                      id={callLangSelectId}
+                      value={callLanguage}
+                      onChange={(e) => {
+                        setCallLanguage(e.target.value as AiScreeningLanguage);
+                        setPreviewData(null);
+                      }}
+                      className="w-full h-9 px-2.5 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer"
+                    >
+                      <option value="Auto">Ask Candidate First (English / Hindi / Marathi)</option>
+                      <option value="English">English</option>
+                      <option value="Hindi">Hindi</option>
+                      <option value="Marathi">Marathi</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor={callDurSelectId}
+                      className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
+                    >
+                      Max Call Duration
+                    </label>
+                    <select
+                      id={callDurSelectId}
+                      value={callMaxDuration}
+                      onChange={(e) => setCallMaxDuration(Number(e.target.value))}
+                      className="w-full h-9 px-2.5 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-semibold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer"
+                    >
+                      <option value={180}>3 minutes</option>
+                      <option value={300}>5 minutes</option>
+                      <option value={420}>7 minutes</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handlePreviewCallFromModal}
+                    disabled={previewLoading || !selectedJobId || !selectedCandidateId}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#111215] text-white font-bold text-xs hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    {previewLoading ? (
+                      <Loader2 size={13} className="animate-spin" />
+                    ) : (
+                      <Sparkles size={13} />
+                    )}
+                    <span>{previewLoading ? 'Preparing Questions...' : 'Preview Questions & Check'}</span>
+                  </button>
+                </div>
+
+                {previewData && (
+                  <div className="space-y-3 pt-2 border-t border-[#E4E7DC]">
+                    {!previewData.eligible && (
+                      <div className="p-3 rounded-xl border border-rose-300 bg-rose-50 text-rose-800 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold flex items-center gap-1.5">
+                            <PhoneOff size={14} /> Call Blocked
+                          </span>
+                          {previewData.blockingReasons.some(
+                            (r) => r.code === 'NO_CONSENT' || r.code === 'NOT_GRANTED'
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={handleGrantConsentFromModal}
+                              disabled={grantingConsent}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                            >
+                              {grantingConsent ? (
+                                <Loader2 size={11} className="animate-spin" />
+                              ) : (
+                                <ShieldCheck size={11} />
+                              )}
+                              <span>Log Candidate Consent Now</span>
+                            </button>
+                          )}
+                        </div>
+                        <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
+                          {previewData.blockingReasons.map((r, i) => (
+                            <li key={i}>{r.message}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    <div className="p-3 rounded-xl bg-[#F8F9F5] border border-[#E4E7DC] space-y-2">
+                      <div className="flex items-center justify-between font-bold text-[#111215]">
+                        <span>Personalized Screening Questions ({previewData.questions.length})</span>
+                        <span className="font-mono text-[11px] text-[#575A51]">
+                          {previewData.candidateSummary.phone}
+                        </span>
+                      </div>
+                      <ol className="list-decimal pl-4 space-y-1 text-[11px] text-[#383A33]">
+                        {previewData.questions.map((q) => (
+                          <li key={q.id}>{q.question}</li>
+                        ))}
+                      </ol>
+                    </div>
+                  </div>
+                )}
+
+                {callModalError && (
+                  <div className="p-3 rounded-xl border border-rose-300 bg-rose-50 text-rose-800 text-xs font-semibold flex items-start gap-2">
+                    <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                    <span>{callModalError}</span>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="px-5 py-3.5 border-t border-[#E4E7DC] bg-[#F8F9F5] flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => callDialogRef.current?.close()}
+              className="px-4 py-2 rounded-xl border border-[#E4E7DC] bg-white text-xs font-bold text-[#111215] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmPlaceCall}
+              disabled={!previewData || !previewData.eligible || placingCall}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 disabled:opacity-45 cursor-pointer"
+            >
+              {placingCall ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <PhoneCall size={13} />
+              )}
+              <span>{placingCall ? 'Dialing Candidate...' : 'Confirm & Place Call'}</span>
+            </button>
+          </div>
+        </div>
+      </dialog>
     </div>
   );
 };

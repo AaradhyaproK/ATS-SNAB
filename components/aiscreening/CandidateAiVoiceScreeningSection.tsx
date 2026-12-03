@@ -124,7 +124,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
 
   const [selectedJobId, setSelectedJobId] = useState<string>(job?.id || availableJobs[0]?.id || '');
   const [language, setLanguage] = useState<AiScreeningLanguage>(
-    candidate.preferredScreeningLanguage || 'English'
+    candidate.preferredScreeningLanguage || 'Auto'
   );
   const [maxDurationSeconds, setMaxDurationSeconds] = useState<number>(420);
 
@@ -448,6 +448,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
               onChange={(e) => setLanguage(e.target.value as AiScreeningLanguage)}
               className="w-full text-xs font-bold bg-transparent text-slate-900 dark:text-white outline-none cursor-pointer"
             >
+              <option value="Auto" className="bg-white dark:bg-[#111]">Ask on Call (Eng / Hin / Mar)</option>
               <option value="English" className="bg-white dark:bg-[#111]">English</option>
               <option value="Hindi" className="bg-white dark:bg-[#111]">Hindi</option>
               <option value="Marathi" className="bg-white dark:bg-[#111]">Marathi</option>
@@ -662,7 +663,11 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                 </div>
                 <div className="p-3 rounded-xl border border-gray-200 dark:border-white/10 bg-gray-50/70 dark:bg-white/[0.02]">
                   <span className="text-[10px] uppercase font-bold text-gray-400 block">Language</span>
-                  <span className="font-bold mt-0.5 block">{previewData.language} (auto-switch enabled)</span>
+                  <span className="font-bold mt-0.5 block">
+                    {previewData.language === 'Auto'
+                      ? 'Ask candidate first (English / Hindi / Marathi)'
+                      : `${previewData.language} (auto-switch enabled)`}
+                  </span>
                 </div>
                 <div className="p-3 rounded-xl border border-gray-200 dark:border-white/10 bg-gray-50/70 dark:bg-white/[0.02]">
                   <span className="text-[10px] uppercase font-bold text-gray-400 block">Consent Status</span>

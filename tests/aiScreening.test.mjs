@@ -151,6 +151,7 @@ function createInMemoryDb(initialCollections = {}) {
 // Scenarios 1, 2, 3: English, Hindi, Marathi language normalization & transcripts
 // ──────────────────────────────────────────────────────────────────────────────
 test('Scenarios 1-3: Supports English, Hindi, and Marathi language config & transcript normalization', () => {
+  assert.deepEqual(normalizeSarvamLanguage('Auto'), { label: 'Auto', code: 'en-IN' });
   assert.deepEqual(normalizeSarvamLanguage('English'), { label: 'English', code: 'en-IN' });
   assert.deepEqual(normalizeSarvamLanguage('hindi'), { label: 'Hindi', code: 'hi-IN' });
   assert.deepEqual(normalizeSarvamLanguage('mr-IN'), { label: 'Marathi', code: 'mr-IN' });

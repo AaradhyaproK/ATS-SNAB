@@ -798,6 +798,13 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
   const extracted = screening.extracted_answers_json;
   const structured = screening.structured_summary_json;
   const scorecard = screening.scorecard_json;
+  const resolvedCallLanguage = (() => {
+    const det = String(screening.detected_language || '').trim();
+    if (det && det.toLowerCase() !== 'unknown' && det.toLowerCase() !== 'auto') return det;
+    const ext = String(extracted?.preferred_language || '').trim();
+    if (ext && ext.toLowerCase() !== 'auto') return ext;
+    return screening.language === 'Auto' ? 'Multilingual (Auto)' : screening.language;
+  })();
   const candidateTurnsCount = transcriptTurns.filter((t) => t.speaker === 'candidate').length;
   const aiTurnsCount = transcriptTurns.filter((t) => t.speaker === 'ai').length;
   const showEnglishTranslations =
@@ -939,12 +946,7 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
 
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-[#E4E7DC] dark:border-white/15 bg-[#F8F9F5] dark:bg-white/5 text-[#383A33] dark:text-gray-200">
                 <Languages size={13} />
-                <span>
-                  {screening.detected_language &&
-                  screening.detected_language.toLowerCase() !== 'unknown'
-                    ? screening.detected_language
-                    : screening.language}
-                </span>
+                <span>{resolvedCallLanguage}</span>
               </span>
             </div>
           </div>
@@ -1048,12 +1050,7 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
                   </div>
                   <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
                     <Languages size={15} className="text-emerald-700 dark:text-emerald-400" />
-                    <span>
-                      {screening.detected_language &&
-                      screening.detected_language.toLowerCase() !== 'unknown'
-                        ? screening.detected_language
-                        : screening.language}
-                    </span>
+                    <span>{resolvedCallLanguage}</span>
                   </div>
                   <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5 truncate">
                     Verified AI Voice Screen

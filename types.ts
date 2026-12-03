@@ -358,7 +358,7 @@ export interface VoiceInterviewResponse {
   };
 }
 
-export type AiScreeningLanguage = 'English' | 'Hindi' | 'Marathi';
+export type AiScreeningLanguage = 'Auto' | 'English' | 'Hindi' | 'Marathi';
 
 export type AiScreeningCallStatus =
   | 'initiated'

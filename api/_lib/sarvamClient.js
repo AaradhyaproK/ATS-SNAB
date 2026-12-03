@@ -85,6 +85,9 @@ export function normalizePhoneToE164(rawPhone) {
 
 export function normalizeSarvamLanguage(langInput) {
   const raw = String(langInput || '').trim().toLowerCase();
+  if (raw === 'auto' || raw === 'ask' || raw === 'ask_on_call' || raw === 'multilingual') {
+    return { label: 'Auto', code: 'en-IN' };
+  }
   if (raw === 'hi' || raw === 'hi-in' || raw === 'hindi') {
     return { label: 'Hindi', code: 'hi-IN' };
   }
