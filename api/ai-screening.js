@@ -1,0 +1,1186 @@
+import crypto from 'node:crypto';
+import {
+  HttpError,
+  authenticateRecruiterRequest,
+  canAccessRecord,
+  getAdminDb,
+  getServerTimestamp,
+} from './_lib/firebaseServer.js';
+import {
+  getSarvamConfig,
+  normalizeSarvamLanguage,
+  createSarvamOutboundCall,
+  verifySarvamWebhookSignature,
+} from './_lib/sarvamClient.js';
+import {
+  getShortLivedRecordingUrl,
+  streamPrivateRecordingFromS3,
+  deletePrivateRecording,
+} from './_lib/s3PrivateStorage.js';
+import {
+  buildSanitizedScreeningContext,
+  generatePersonalizedScreeningQuestions,
+  buildSarvamAgentVariables,
+  createEmptyExtractedAnswers,
+} from './_lib/questionGenerator.js';
+import {
+  getScreeningPolicyConfig,
+  getDateKeys,
+  resolveCandidateRecord,
+  resolveJobRecord,
+  resolveConsentStatus,
+  validateCallEligibility,
+  incrementUsageCounters,
+} from './_lib/screeningPolicy.js';
+import {
+  processCompletedOrUpdatedAttempt,
+  syncScreeningWithSarvamIfNeeded,
+} from './_lib/screeningSync.js';
+
+export const config = {
+  api: {
+    bodyParser: false,
+  },
+};
+
+async function readRequestBody(req) {
+  if (Buffer.isBuffer(req.rawBody)) {
+    const rawStr = req.rawBody.toString('utf8');
+    let parsed = req.body;
+    if (!parsed || (typeof parsed === 'object' && Object.keys(parsed).length === 0)) {
+      try {
+        parsed = rawStr ? JSON.parse(rawStr) : {};
+      } catch {
+        parsed = {};
+      }
+    }
+    return { rawBuffer: req.rawBody, body: parsed || {} };
+  }
+
+  if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body) && Object.keys(req.body).length > 0) {
+    const rawBuffer = Buffer.from(JSON.stringify(req.body), 'utf8');
+    return { rawBuffer, body: req.body };
+  }
+
+  if (typeof req.body === 'string' && req.body.length > 0) {
+    const rawBuffer = Buffer.from(req.body, 'utf8');
+    let parsed = {};
+    try {
+      parsed = JSON.parse(req.body);
+    } catch {
+      parsed = {};
+    }
+    return { rawBuffer, body: parsed };
+  }
+
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
+  }
+  const rawBuffer = Buffer.concat(chunks);
+  const rawStr = rawBuffer.toString('utf8');
+  let parsed = {};
+  if (rawStr) {
+    try {
+      parsed = JSON.parse(rawStr);
+    } catch {
+      parsed = {};
+    }
+  }
+  return { rawBuffer, body: parsed };
+}
+
+function parseRoute(req) {
+  const query = req.query || {};
+  const explicitRoute = String(query.route || '').trim();
+  const explicitId = String(query.id || '').trim();
+  if (explicitRoute) {
+    return { route: explicitRoute, id: explicitId };
+  }
+
+  const rawUrl = String(req.url || '');
+  const pathname = rawUrl.split('?')[0];
+
+  if (pathname === '/api/ai-screening/start') return { route: 'start', id: '' };
+  if (pathname === '/api/ai-screening/on-start') return { route: 'on-start', id: '' };
+  if (pathname === '/api/ai-screening/webhook') return { route: 'webhook', id: '' };
+  if (pathname === '/api/ai-screening/usage') return { route: 'usage', id: '' };
+  if (pathname === '/api/ai-screening/consent') return { route: 'consent', id: '' };
+
+  let m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/transcript$/);
+  if (m) return { route: 'transcript', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/recording$/);
+  if (m) return { route: 'recording', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/review$/);
+  if (m) return { route: 'review', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/sync$/);
+  if (m) return { route: 'sync', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/([^/]+)$/);
+  if (m) return { route: 'detail', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/candidates\/([^/]+)\/ai-screenings$/);
+  if (m) return { route: 'candidate-list', id: decodeURIComponent(m[1]) };
+
+  return { route: '', id: '' };
+}
+
+function serializeScreeningForClient(docData) {
+  if (!docData) return null;
+  const {
+    recording_storage_key,
+    recording_sha256,
+    final_agent_variables,
+    sanitized_context_json,
+    ...safeFields
+  } = docData;
+
+  const normalizeTs = (val) => {
+    if (!val) return null;
+    if (typeof val?.toDate === 'function') return val.toDate().toISOString();
+    if (typeof val?.seconds === 'number') return new Date(val.seconds * 1000).toISOString();
+    return val;
+  };
+
+  return {
+    ...safeFields,
+    created_at: normalizeTs(safeFields.created_at) || (safeFields.created_at_ms ? new Date(safeFields.created_at_ms).toISOString() : null),
+    updated_at: normalizeTs(safeFields.updated_at) || (safeFields.updated_at_ms ? new Date(safeFields.updated_at_ms).toISOString() : null),
+    has_recording: Boolean(recording_storage_key && safeFields.recording_status === 'available'),
+    context_summary: sanitized_context_json
+      ? {
+          resume_analysis_status: sanitized_context_json.resume_analysis_status,
+          total_experience_years: sanitized_context_json.total_experience_years,
+          current_role: sanitized_context_json.current_role,
+          current_company: sanitized_context_json.current_company,
+        }
+      : null,
+    final_agent_variables_keys: final_agent_variables ? Object.keys(final_agent_variables) : [],
+  };
+}
+
+function canRecruiterAccessCandidateAndJob(actor, candidate, job) {
+  if (actor.isAdmin) return true;
+
+  const isPublicPool =
+    candidate?.recruiterUID === 'PUBLIC_JOB_SEEKER_POOL' ||
+    candidate?.recruiterUID === 'DSOURCE_PUBLIC_JOB_SEEKER_POOL' ||
+    candidate?.isPublicCandidate === true ||
+    candidate?.isGlobalPublicCandidate === true;
+
+  const jobAllowed = canAccessRecord(actor, job);
+  const candAllowed = isPublicPool ? jobAllowed : canAccessRecord(actor, candidate);
+
+  // Recruiter must own/belong to team of the job (or candidate if private pool)
+  return Boolean(jobAllowed || (!job?.recruiterUID && candAllowed));
+}
+
+function resolveWebhookPublicUrl(req) {
+  const explicit = (process.env.SARVAM_WEBHOOK_PUBLIC_URL || '').trim();
+  if (explicit && /^https:\/\//i.test(explicit)) return explicit;
+
+  const host = req.headers?.['x-forwarded-host'] || req.headers?.host || '';
+  const proto = req.headers?.['x-forwarded-proto'] || 'https';
+  if (host && !/localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(host) && proto === 'https') {
+    return `${proto}://${host}/api/ai-screening/webhook`;
+  }
+  return '';
+}
+
+function verifyOnStartSecret(req) {
+  const cfg = getSarvamConfig();
+  if (!cfg.onStartSecret) {
+    throw new HttpError(500, 'SARVAM_ON_START_SECRET is not configured on the server.', 'ON_START_UNCONFIGURED');
+  }
+  const authHeader = String(req.headers?.authorization || req.headers?.Authorization || '');
+  const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || '';
+  const hookHeader = String(req.headers?.['x-sarvam-hook-secret'] || req.headers?.['x-hook-secret'] || '').trim();
+  const provided = hookHeader || bearer;
+
+  if (!provided) {
+    throw new HttpError(401, 'Missing hook secret.', 'UNAUTHORIZED');
+  }
+
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(cfg.onStartSecret, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new HttpError(401, 'Invalid hook secret.', 'UNAUTHORIZED');
+  }
+}
+
+async function handleStart(req, res) {
+  if (req.method !== 'POST') {
+    throw new HttpError(405, 'Method Not Allowed. Use POST.');
+  }
+
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const { body } = await readRequestBody(req);
+
+  const candidateId = String(body.candidateId || '').trim();
+  const jobId = String(body.jobId || '').trim();
+  const candidateEmailHint = String(body.candidateEmail || '').trim().toLowerCase();
+  const dryRun = Boolean(body.dryRun || body.preview);
+  const confirmed = Boolean(body.confirmed);
+  const { label: normalizedLanguage } = normalizeSarvamLanguage(body.language || body.preferredLanguage);
+
+  if (!candidateId || !jobId) {
+    throw new HttpError(400, 'candidateId and jobId are required.', 'MISSING_PARAMS');
+  }
+
+  const [candidate, job] = await Promise.all([
+    resolveCandidateRecord(db, candidateId, candidateEmailHint),
+    resolveJobRecord(db, jobId),
+  ]);
+
+  if (!candidate) {
+    throw new HttpError(404, 'Candidate record could not be found.', 'CANDIDATE_NOT_FOUND');
+  }
+  if (!job) {
+    throw new HttpError(404, 'Job description record could not be found.', 'JOB_NOT_FOUND');
+  }
+
+  if (!canRecruiterAccessCandidateAndJob(actor, candidate, job)) {
+    throw new HttpError(403, 'You do not have permission to screen this candidate for this job.', 'FORBIDDEN');
+  }
+
+  // Dry run / Confirmation preview
+  if (dryRun) {
+    const policy = getScreeningPolicyConfig();
+    const consent = await resolveConsentStatus(db, candidate, candidateId);
+    const sarvamCfg = getSarvamConfig();
+    const generated = await generatePersonalizedScreeningQuestions(candidate, job, normalizedLanguage);
+
+    let eligible = true;
+    const blockingReasons = [];
+    try {
+      await validateCallEligibility({
+        db,
+        actor,
+        candidate,
+        candidateId,
+        job,
+        jobId,
+        requestedMaxDuration: body.maxDurationSeconds,
+      });
+    } catch (eligErr) {
+      eligible = false;
+      blockingReasons.push({ code: eligErr.code || 'INELIGIBLE', message: eligErr.message });
+    }
+
+    if (!sarvamCfg.configured) {
+      eligible = false;
+      blockingReasons.push({
+        code: 'SARVAM_NOT_CONFIGURED',
+        message: `Missing Sarvam configuration: ${sarvamCfg.missingKeys.join(', ')}`,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      dryRun: true,
+      eligible,
+      blockingReasons,
+      sarvamConfigured: sarvamCfg.configured,
+      missingSarvamKeys: sarvamCfg.missingKeys,
+      consent,
+      candidateSummary: {
+        id: candidate.id,
+        name: generated.context.candidate_name,
+        phone: candidate.phone || candidate.phoneNumber || candidate.candidatePhone || '',
+        experienceYears: generated.context.total_experience_years,
+        currentRole: generated.context.current_role,
+        currentCompany: generated.context.current_company,
+        resumeAnalysisStatus: generated.context.resume_analysis_status,
+      },
+      jobSummary: {
+        id: job.id,
+        title: generated.context.job_title,
+        companyName: generated.context.company_name,
+        requiredExperience: generated.context.required_experience,
+        requiredSkills: generated.context.required_skills,
+      },
+      language: normalizedLanguage,
+      maxDurationSeconds: Math.min(
+        policy.maxDurationSeconds,
+        Math.max(120, Number(body.maxDurationSeconds) || policy.maxDurationSeconds)
+      ),
+      questions: generated.questions,
+      questionGenerator: generated.generator,
+    });
+  }
+
+  if (!confirmed) {
+    throw new HttpError(400, 'Explicit recruiter confirmation is required before placing the outbound AI call.', 'CONFIRMATION_REQUIRED');
+  }
+
+  const eligibility = await validateCallEligibility({
+    db,
+    actor,
+    candidate,
+    candidateId,
+    job,
+    jobId,
+    requestedMaxDuration: body.maxDurationSeconds,
+  });
+
+  // Acquire short-lived atomic lock to stop rapid double-clicks / duplicate billing
+  const lockId = crypto
+    .createHash('sha256')
+    .update(`${candidateId}::${jobId}`)
+    .digest('hex')
+    .slice(0, 32);
+  const lockRef = db.collection('ai_screening_locks').doc(lockId);
+
+  await db.runTransaction(async (tx) => {
+    const lockSnap = await tx.get(lockRef);
+    if (lockSnap.exists) {
+      const lockData = lockSnap.data();
+      if (lockData.expires_at_ms && lockData.expires_at_ms > Date.now()) {
+        throw new HttpError(409, 'A call initiation request for this candidate is already in progress.', 'DUPLICATE_IN_FLIGHT');
+      }
+    }
+    tx.set(lockRef, {
+      candidate_id: candidateId,
+      job_id: jobId,
+      recruiter_id: actor.uid,
+      expires_at_ms: Date.now() + 90_000,
+      created_at: getServerTimestamp(),
+    });
+  });
+
+  const screeningId = `scr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const screeningRef = db.collection('ai_screenings').doc(screeningId);
+
+  try {
+    const ctx = buildSanitizedScreeningContext(candidate, job);
+    let questions = Array.isArray(body.questions)
+      ? body.questions
+          .map((q, idx) => {
+            const qText = typeof q === 'string' ? q.trim() : String(q?.question || '').trim();
+            if (!qText) return null;
+            return {
+              id: String(q?.id || `q_${idx + 1}`),
+              category: String(q?.category || 'job_specific'),
+              question: qText.slice(0, 350),
+              grounded_in: String(q?.grounded_in || 'recruiter_confirmed'),
+            };
+          })
+          .filter(Boolean)
+          .slice(0, 12)
+      : [];
+
+    if (questions.length === 0) {
+      const generated = await generatePersonalizedScreeningQuestions(candidate, job, normalizedLanguage);
+      questions = generated.questions;
+    }
+
+    const agentVariables = buildSarvamAgentVariables({
+      screeningId,
+      ctx,
+      questions,
+      preferredLanguage: normalizedLanguage,
+      maxDurationSeconds: eligibility.maxDurationSeconds,
+    });
+
+    const sarvamCall = await createSarvamOutboundCall({
+      candidatePhone: eligibility.e164Phone,
+      agentVariables,
+      webhookUrl: resolveWebhookPublicUrl(req),
+      metadata: {
+        screening_id: screeningId,
+        candidate_id: candidateId,
+        job_id: jobId,
+        team_id: actor.teamId,
+      },
+    });
+
+    const nowMs = Date.now();
+    const record = {
+      id: screeningId,
+      candidate_id: candidateId,
+      candidate_email: String(candidate.email || candidateEmailHint || '').toLowerCase(),
+      candidate_name: ctx.candidate_name,
+      candidate_phone: eligibility.e164Phone,
+      job_id: jobId,
+      job_title: ctx.job_title,
+      company_name: ctx.company_name,
+      recruiter_id: actor.uid,
+      recruiter_name: actor.name,
+      team_id: actor.teamId,
+      sarvam_attempt_id: sarvamCall.attemptId,
+      sarvam_interaction_id: null,
+      sarvam_agent_id: sarvamCall.appId,
+      sarvam_app_version: sarvamCall.appVersion,
+      language: normalizedLanguage,
+      detected_language: normalizedLanguage,
+      max_duration_seconds: eligibility.maxDurationSeconds,
+      questions_json: questions,
+      sanitized_context_json: ctx,
+      final_agent_variables: agentVariables,
+      call_status: 'initiated',
+      call_duration: 0,
+      call_started_at: new Date(nowMs).toISOString(),
+      call_ended_at: null,
+      transcript_json: [],
+      extracted_answers_json: createEmptyExtractedAnswers(normalizedLanguage),
+      screening_summary: '',
+      structured_summary_json: null,
+      recording_storage_key: null,
+      recording_status: 'pending',
+      recording_duration_seconds: null,
+      recording_size_bytes: null,
+      recording_channels: null,
+      recording_retry_count: 0,
+      recording_next_retry_at_ms: null,
+      consent_status: eligibility.consent.status,
+      consent_record_id: eligibility.consent.consentRecordId,
+      recruiter_decision: null,
+      recruiter_notes: '',
+      reviewed_by: null,
+      reviewed_at: null,
+      estimated_cost_inr: 0,
+      usage_finalized: false,
+      created_at: getServerTimestamp(),
+      updated_at: getServerTimestamp(),
+      created_at_ms: nowMs,
+      updated_at_ms: nowMs,
+    };
+
+    await screeningRef.set(record);
+
+    await incrementUsageCounters(db, actor.teamId, { callsInitiated: 1 });
+
+    // Audit log
+    await db.collection('auditLogs').add({
+      teamId: actor.teamId,
+      action: 'ai_voice_screening_started',
+      details: `Initiated Sarvam AI Voice Screening call for ${ctx.candidate_name} (${ctx.job_title}, ${normalizedLanguage}). Attempt ID: ${sarvamCall.attemptId}`,
+      performedBy: {
+        uid: actor.uid,
+        name: actor.name,
+        email: actor.email,
+        role: actor.role,
+      },
+      createdAt: getServerTimestamp(),
+      isoTimestamp: new Date(nowMs).toISOString(),
+    }).catch(() => {});
+
+    return res.status(200).json({
+      success: true,
+      screening: serializeScreeningForClient({ ...record, created_at: new Date(nowMs).toISOString(), updated_at: new Date(nowMs).toISOString() }),
+    });
+  } finally {
+    await lockRef.delete().catch(() => {});
+  }
+}
+
+async function handleOnStart(req, res) {
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+
+  verifyOnStartSecret(req);
+  const db = getAdminDb();
+  const { body } = req.method === 'POST' ? await readRequestBody(req) : { body: {} };
+
+  const screeningId = String(body.screening_id || req.query?.screening_id || '').trim();
+  const attemptId = String(body.attempt_id || req.query?.attempt_id || '').trim();
+
+  let snap = null;
+  if (screeningId) {
+    const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
+    if (docSnap.exists) snap = docSnap;
+  } else if (attemptId) {
+    const qSnap = await db
+      .collection('ai_screenings')
+      .where('sarvam_attempt_id', '==', attemptId)
+      .limit(1)
+      .get();
+    if (!qSnap.empty) snap = qSnap.docs[0];
+  }
+
+  if (!snap) {
+    throw new HttpError(404, 'Screening context not found for on-start hook.', 'SCREENING_NOT_FOUND');
+  }
+
+  const data = snap.data();
+  if (data.call_status === 'initiated' || data.call_status === 'ringing') {
+    await snap.ref.set(
+      {
+        call_status: 'in_progress',
+        updated_at: getServerTimestamp(),
+        updated_at_ms: Date.now(),
+      },
+      { merge: true }
+    );
+  }
+
+  const vars = buildSarvamAgentVariables({
+    screeningId: snap.id,
+    ctx: data.sanitized_context_json || {},
+    questions: data.questions_json || [],
+    preferredLanguage: data.language || 'English',
+    maxDurationSeconds: data.max_duration_seconds || 420,
+  });
+
+  return res.status(200).json({
+    success: true,
+    ...vars,
+    agent_variables: vars,
+  });
+}
+
+async function handleWebhook(req, res) {
+  if (req.method !== 'POST') {
+    throw new HttpError(405, 'Method Not Allowed. Use POST.');
+  }
+
+  const db = getAdminDb();
+  const cfg = getSarvamConfig();
+  const { rawBuffer, body } = await readRequestBody(req);
+
+  const signatureHeader = String(req.headers?.['sarvam-signature'] || req.headers?.['Sarvam-Signature'] || '');
+  const timestampHeader = String(req.headers?.['sarvam-timestamp'] || req.headers?.['Sarvam-Timestamp'] || '');
+
+  const sigCheck = verifySarvamWebhookSignature({
+    rawBodyBuffer: rawBuffer,
+    signatureHeader,
+    timestampHeader,
+    secret: cfg.webhookSecret,
+  });
+
+  const attemptId = String(body?.attempt_id || '').trim() || null;
+  const interactionId = String(body?.interaction_id || '').trim() || null;
+  const webhookStatus = String(body?.status || body?.connectivity_status || body?.completion_status || 'unknown').trim();
+  const metadataScreeningId = String(body?.webhook_config?.metadata?.screening_id || '').trim() || null;
+
+  const eventHash = crypto
+    .createHash('sha256')
+    .update(`${attemptId || ''}|${interactionId || ''}|${webhookStatus}|${rawBuffer.toString('utf8')}`)
+    .digest('hex');
+
+  const eventRef = db.collection('ai_screening_webhook_events').doc(eventHash);
+
+  if (!sigCheck.valid) {
+    await eventRef.set({
+      id: eventHash,
+      sarvam_attempt_id: attemptId,
+      sarvam_interaction_id: interactionId,
+      event_type: 'sarvam_outbound_webhook',
+      status: webhookStatus,
+      signature_valid: false,
+      signature_error: sigCheck.reason,
+      processing_status: 'rejected',
+      received_at: getServerTimestamp(),
+      received_at_ms: Date.now(),
+    }, { merge: true }).catch(() => {});
+
+    return res.status(401).json({
+      success: false,
+      error: sigCheck.reason || 'Invalid webhook signature.',
+    });
+  }
+
+  if (!attemptId && !metadataScreeningId && !interactionId) {
+    return res.status(400).json({
+      success: false,
+      error: 'Webhook payload missing attempt_id, interaction_id, or metadata.screening_id.',
+    });
+  }
+
+  // Save event BEFORE acknowledging or processing (idempotency check)
+  let isDuplicate = false;
+  await db.runTransaction(async (tx) => {
+    const existing = await tx.get(eventRef);
+    if (existing.exists && existing.data()?.processing_status === 'processed') {
+      isDuplicate = true;
+      tx.set(
+        eventRef,
+        {
+          duplicate_count: (Number(existing.data()?.duplicate_count) || 0) + 1,
+          last_duplicate_at: getServerTimestamp(),
+        },
+        { merge: true }
+      );
+      return;
+    }
+
+    tx.set(eventRef, {
+      id: eventHash,
+      sarvam_attempt_id: attemptId,
+      sarvam_interaction_id: interactionId,
+      screening_id: metadataScreeningId,
+      event_type: 'sarvam_outbound_webhook',
+      status: webhookStatus,
+      signature_valid: true,
+      payload_json: body,
+      processing_status: 'received',
+      retry_count: Number(existing.data()?.retry_count || 0),
+      received_at: existing.exists ? existing.data()?.received_at : getServerTimestamp(),
+      received_at_ms: existing.exists ? existing.data()?.received_at_ms : Date.now(),
+      updated_at: getServerTimestamp(),
+    });
+  });
+
+  if (isDuplicate) {
+    return res.status(200).json({ received: true, duplicate: true, eventId: eventHash });
+  }
+
+  // Locate associated screening document
+  let screeningSnap = null;
+  if (metadataScreeningId) {
+    const s = await db.collection('ai_screenings').doc(metadataScreeningId).get();
+    if (s.exists) screeningSnap = s;
+  }
+  if (!screeningSnap && attemptId) {
+    const q = await db
+      .collection('ai_screenings')
+      .where('sarvam_attempt_id', '==', attemptId)
+      .limit(1)
+      .get();
+    if (!q.empty) screeningSnap = q.docs[0];
+  }
+  if (!screeningSnap && interactionId) {
+    const q = await db
+      .collection('ai_screenings')
+      .where('sarvam_interaction_id', '==', interactionId)
+      .limit(1)
+      .get();
+    if (!q.empty) screeningSnap = q.docs[0];
+  }
+
+  if (!screeningSnap) {
+    await eventRef.set(
+      {
+        processing_status: 'orphaned',
+        error_message: 'No matching ai_screenings record found.',
+        processed_at: getServerTimestamp(),
+      },
+      { merge: true }
+    );
+    return res.status(200).json({ received: true, matched: false, eventId: eventHash });
+  }
+
+  try {
+    const updated = await processCompletedOrUpdatedAttempt({
+      db,
+      screeningDocRef: screeningSnap.ref,
+      screeningData: screeningSnap.data(),
+      sarvamPayload: body,
+      allowShortRecordingWait: true,
+    });
+
+    await eventRef.set(
+      {
+        screening_id: screeningSnap.id,
+        processing_status: 'processed',
+        processed_at: getServerTimestamp(),
+      },
+      { merge: true }
+    );
+
+    return res.status(200).json({
+      received: true,
+      eventId: eventHash,
+      screeningId: screeningSnap.id,
+      callStatus: updated.call_status,
+      recordingStatus: updated.recording_status,
+    });
+  } catch (err) {
+    await eventRef.set(
+      {
+        screening_id: screeningSnap.id,
+        processing_status: 'failed',
+        error_message: err?.message || 'Webhook processing error',
+        processed_at: getServerTimestamp(),
+      },
+      { merge: true }
+    );
+    throw err;
+  }
+}
+
+async function handleGetDetail(req, res, screeningId, forceSync = false) {
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+
+  const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
+  if (!docSnap.exists) {
+    throw new HttpError(404, 'AI screening record not found.', 'NOT_FOUND');
+  }
+
+  const data = docSnap.data();
+  if (!canAccessRecord(actor, data)) {
+    throw new HttpError(403, 'Forbidden. You cannot access another recruiter team\'s screening.', 'FORBIDDEN');
+  }
+
+  const synced = await syncScreeningWithSarvamIfNeeded(db, docSnap, forceSync);
+  return res.status(200).json({
+    success: true,
+    screening: serializeScreeningForClient(synced),
+  });
+}
+
+async function handleGetTranscript(req, res, screeningId) {
+  if (req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+
+  const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
+  if (!docSnap.exists) {
+    throw new HttpError(404, 'AI screening record not found.', 'NOT_FOUND');
+  }
+  const data = docSnap.data();
+  if (!canAccessRecord(actor, data)) {
+    throw new HttpError(403, 'Forbidden.', 'FORBIDDEN');
+  }
+
+  const synced = await syncScreeningWithSarvamIfNeeded(db, docSnap, false);
+  return res.status(200).json({
+    success: true,
+    id: synced.id,
+    call_status: synced.call_status,
+    language: synced.detected_language || synced.language,
+    transcript: synced.transcript_json || [],
+    extracted_answers: synced.extracted_answers_json || null,
+  });
+}
+
+async function handleRecording(req, res, screeningId) {
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+
+  const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
+  if (!docSnap.exists) {
+    throw new HttpError(404, 'AI screening record not found.', 'NOT_FOUND');
+  }
+
+  let data = docSnap.data();
+  if (!canAccessRecord(actor, data)) {
+    throw new HttpError(403, 'Forbidden. You are not authorized to access this recording.', 'FORBIDDEN');
+  }
+
+  if (req.method === 'DELETE') {
+    if (data.recording_storage_key) {
+      await deletePrivateRecording(data.recording_storage_key);
+    }
+    await docSnap.ref.set(
+      {
+        recording_storage_key: null,
+        recording_status: 'deleted',
+        recording_deleted_by: actor.uid,
+        recording_deleted_at: getServerTimestamp(),
+        updated_at: getServerTimestamp(),
+      },
+      { merge: true }
+    );
+    await db.collection('auditLogs').add({
+      teamId: actor.teamId,
+      action: 'ai_voice_recording_deleted',
+      details: `Deleted WAV recording for AI screening ${screeningId} (${data.candidate_name || 'Candidate'})`,
+      performedBy: { uid: actor.uid, name: actor.name, email: actor.email, role: actor.role },
+      createdAt: getServerTimestamp(),
+      isoTimestamp: new Date().toISOString(),
+    }).catch(() => {});
+
+    return res.status(200).json({ success: true, deleted: true });
+  }
+
+  if (req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+
+  if (data.recording_status === 'processing') {
+    data = await syncScreeningWithSarvamIfNeeded(db, docSnap, true);
+  }
+
+  if (!data.recording_storage_key || data.recording_status !== 'available') {
+    return res.status(404).json({
+      success: false,
+      recording_status: data.recording_status || 'not_applicable',
+      error:
+        data.recording_status === 'processing'
+          ? 'Call recording is still being processed by Sarvam. Please retry shortly.'
+          : data.recording_status === 'deleted'
+            ? 'Recording was deleted per retention policy.'
+            : 'No recording is available for this call.',
+    });
+  }
+
+  const mode = String(req.query?.mode || '').toLowerCase();
+  const isDownload = req.query?.download === '1' || req.query?.download === 'true';
+
+  if (mode === 'signed-url') {
+    const fileName = isDownload
+      ? `${String(data.candidate_name || 'candidate').replace(/[^a-zA-Z0-9_-]/g, '_')}_${screeningId}.wav`
+      : '';
+    const signed = await getShortLivedRecordingUrl(data.recording_storage_key, {
+      downloadFileName: fileName,
+      expiresInSeconds: 300,
+    });
+    return res.status(200).json({
+      success: true,
+      signedUrl: signed.signedUrl,
+      expiresInSeconds: signed.expiresInSeconds,
+      contentType: 'audio/wav',
+      channels: data.recording_channels || 2,
+      durationSeconds: data.recording_duration_seconds || data.call_duration || null,
+    });
+  }
+
+  // Authenticated streaming from private S3 (supports HTTP Range seeking & download)
+  const rangeHeader = req.headers?.range || req.headers?.Range || '';
+  const streamResult = await streamPrivateRecordingFromS3(data.recording_storage_key, rangeHeader);
+
+  res.setHeader('Content-Type', streamResult.contentType || 'audio/wav');
+  res.setHeader('Accept-Ranges', streamResult.acceptRanges || 'bytes');
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (isDownload) {
+    const safeName = `${String(data.candidate_name || 'candidate').replace(/[^a-zA-Z0-9_-]/g, '_')}_${screeningId}.wav`;
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+  }
+  if (streamResult.contentRange) {
+    res.setHeader('Content-Range', streamResult.contentRange);
+  }
+  res.setHeader('Content-Length', streamResult.buffer.length);
+  return res.status(streamResult.isPartial ? 206 : 200).send(streamResult.buffer);
+}
+
+async function handleReview(req, res, screeningId) {
+  if (req.method !== 'POST') {
+    throw new HttpError(405, 'Method Not Allowed. Use POST.');
+  }
+
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const { body } = await readRequestBody(req);
+
+  const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
+  if (!docSnap.exists) {
+    throw new HttpError(404, 'AI screening record not found.', 'NOT_FOUND');
+  }
+
+  const data = docSnap.data();
+  if (!canAccessRecord(actor, data)) {
+    throw new HttpError(403, 'Forbidden.', 'FORBIDDEN');
+  }
+
+  const allowedDecisions = new Set([
+    'Shortlist',
+    'Needs review',
+    'Not proceeding',
+    'Schedule interview',
+  ]);
+
+  const decision = body.decision !== undefined ? String(body.decision || '').trim() : data.recruiter_decision;
+  if (decision && !allowedDecisions.has(decision)) {
+    throw new HttpError(
+      400,
+      'Invalid recruiter decision. Allowed: Shortlist, Needs review, Not proceeding, Schedule interview.',
+      'INVALID_DECISION'
+    );
+  }
+
+  const notes =
+    body.notes !== undefined
+      ? String(body.notes || '').trim().slice(0, 4000)
+      : data.recruiter_notes || '';
+
+  const nowIso = new Date().toISOString();
+  await docSnap.ref.set(
+    {
+      recruiter_decision: decision || null,
+      recruiter_notes: notes,
+      reviewed_by: actor.uid,
+      reviewed_by_name: actor.name,
+      reviewed_at: nowIso,
+      updated_at: getServerTimestamp(),
+      updated_at_ms: Date.now(),
+    },
+    { merge: true }
+  );
+
+  await db.collection('auditLogs').add({
+    teamId: actor.teamId,
+    action: 'ai_voice_screening_reviewed',
+    details: `Updated AI Voice Screening review for ${data.candidate_name || screeningId}: ${decision || 'Notes updated'}`,
+    performedBy: { uid: actor.uid, name: actor.name, email: actor.email, role: actor.role },
+    createdAt: getServerTimestamp(),
+    isoTimestamp: nowIso,
+  }).catch(() => {});
+
+  const refreshed = await docSnap.ref.get();
+  return res.status(200).json({
+    success: true,
+    screening: serializeScreeningForClient({ id: refreshed.id, ...refreshed.data() }),
+  });
+}
+
+async function handleCandidateList(req, res, candidateId) {
+  if (req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const emailHint = String(req.query?.email || '').trim().toLowerCase();
+  const jobIdFilter = String(req.query?.jobId || '').trim();
+
+  const queries = [
+    db.collection('ai_screenings').where('candidate_id', '==', candidateId).limit(30).get(),
+  ];
+
+  if (emailHint) {
+    queries.push(
+      db.collection('ai_screenings').where('candidate_email', '==', emailHint).limit(30).get()
+    );
+  }
+
+  const snaps = await Promise.all(queries);
+  const docMap = new Map();
+  for (const snap of snaps) {
+    for (const d of snap.docs) {
+      if (!docMap.has(d.id)) docMap.set(d.id, d);
+    }
+  }
+
+  const authorizedDocs = Array.from(docMap.values()).filter((d) => {
+    const data = d.data();
+    if (!canAccessRecord(actor, data)) return false;
+    if (jobIdFilter && data.job_id !== jobIdFilter) return false;
+    return true;
+  });
+
+  // Sync any in-flight or delayed-recording screenings opportunistically
+  const synced = await Promise.all(
+    authorizedDocs.map((d) => syncScreeningWithSarvamIfNeeded(db, d, false))
+  );
+
+  synced.sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0));
+
+  return res.status(200).json({
+    success: true,
+    screenings: synced.map(serializeScreeningForClient),
+  });
+}
+
+async function handleConsentUpdate(req, res) {
+  if (req.method !== 'POST') {
+    throw new HttpError(405, 'Method Not Allowed. Use POST.');
+  }
+
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const { body } = await readRequestBody(req);
+
+  const candidateId = String(body.candidateId || '').trim();
+  const jobId = String(body.jobId || '').trim();
+  const consentMethod = String(body.method || '').trim();
+  const consentNote = String(body.note || '').trim().slice(0, 500);
+  const granted = body.granted === true;
+
+  if (!candidateId) {
+    throw new HttpError(400, 'candidateId is required.', 'MISSING_CANDIDATE_ID');
+  }
+  if (!granted || !consentMethod) {
+    throw new HttpError(400, 'Explicit consent confirmation and documented source method are required.', 'INVALID_CONSENT_PAYLOAD');
+  }
+
+  const candidate = await resolveCandidateRecord(db, candidateId, String(body.candidateEmail || ''));
+  const job = jobId ? await resolveJobRecord(db, jobId) : null;
+  if (!candidate) {
+    throw new HttpError(404, 'Candidate record not found.', 'CANDIDATE_NOT_FOUND');
+  }
+  if (!canRecruiterAccessCandidateAndJob(actor, candidate, job || candidate)) {
+    throw new HttpError(403, 'Forbidden.', 'FORBIDDEN');
+  }
+
+  const consentId = `consent_voice_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const nowIso = new Date().toISOString();
+
+  await db.collection('candidateConsents').doc(consentId).set({
+    consentId,
+    consentType: 'ai_voice_screening',
+    aiVoiceCallConsent: true,
+    candidateId,
+    jobId: jobId || null,
+    candidateName: candidate.name || '',
+    candidateEmail: String(candidate.email || '').toLowerCase(),
+    candidatePhone: candidate.phone || candidate.phoneNumber || '',
+    acceptedItemIds: ['ai_voice_call', 'call_recording', 'ai_processing'],
+    acceptedAll: true,
+    consentMethod,
+    documentedNote: consentNote,
+    documentedByUid: actor.uid,
+    documentedByName: actor.name,
+    teamId: actor.teamId,
+    status: 'accepted',
+    acceptedAt: getServerTimestamp(),
+    createdAt: getServerTimestamp(),
+    isoTimestamp: nowIso,
+  });
+
+  if (candidate.collection === 'resumeDumpCandidates' || candidate.collection === 'resumeDump') {
+    await db.collection(candidate.collection).doc(candidate.id).set(
+      {
+        aiCallConsentStatus: 'granted',
+        aiCallConsentId: consentId,
+        aiCallConsentMethod: consentMethod,
+        aiCallConsentAt: nowIso,
+      },
+      { merge: true }
+    );
+  } else if (candidate.collection === 'candidateApplications' || candidate.collection === 'jobApplications') {
+    await db.collection(candidate.collection).doc(candidate.id).set(
+      {
+        aiCallConsentStatus: 'granted',
+        aiCallConsentId: consentId,
+        aiCallConsentMethod: consentMethod,
+        aiCallConsentAt: nowIso,
+      },
+      { merge: true }
+    );
+  }
+
+  return res.status(200).json({
+    success: true,
+    consent: {
+      status: 'granted',
+      consentRecordId: consentId,
+      method: consentMethod,
+      acceptedAt: nowIso,
+    },
+  });
+}
+
+async function handleUsage(req, res) {
+  if (req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed.');
+  }
+
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const policy = getScreeningPolicyConfig();
+  const sarvamCfg = getSarvamConfig();
+  const { dayKey, monthKey } = getDateKeys();
+
+  const [dailySnap, monthlySnap, recentSnap] = await Promise.all([
+    db.collection('ai_screening_usage_daily').doc(`${actor.teamId}_${dayKey}`).get(),
+    db.collection('ai_screening_usage').doc(`${actor.teamId}_${monthKey}`).get(),
+    db
+      .collection('ai_screenings')
+      .where('team_id', '==', actor.teamId)
+      .limit(50)
+      .get(),
+  ]);
+
+  const daily = dailySnap.exists
+    ? dailySnap.data()
+    : { calls_initiated: 0, calls_connected: 0, calls_failed: 0, total_duration_seconds: 0, estimated_cost_inr: 0 };
+  const monthly = monthlySnap.exists
+    ? monthlySnap.data()
+    : { calls_initiated: 0, calls_connected: 0, calls_failed: 0, total_duration_seconds: 0, estimated_cost_inr: 0 };
+
+  const recentCalls = recentSnap.docs
+    .map((d) => serializeScreeningForClient({ id: d.id, ...d.data() }))
+    .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))
+    .slice(0, 25);
+
+  const monthlyConnected = Number(monthly.calls_connected || 0);
+  const monthlyTotalCost = Number(monthly.estimated_cost_inr || 0);
+  const avgCostPerCandidate =
+    monthlyConnected > 0 ? Number((monthlyTotalCost / monthlyConnected).toFixed(2)) : 0;
+
+  return res.status(200).json({
+    success: true,
+    sarvamConfigured: sarvamCfg.configured,
+    missingSarvamKeys: sarvamCfg.missingKeys,
+    dayKey,
+    monthKey,
+    limits: {
+      dailyCallLimit: policy.dailyCallLimit,
+      monthlyCallLimit: policy.monthlyCallLimit,
+      maxDurationSeconds: policy.maxDurationSeconds,
+      duplicateWindowMinutes: policy.duplicateWindowMinutes,
+      retentionDays: policy.retentionDays,
+      maxRecordingRetries: policy.maxRecordingRetries,
+      sarvamCostPerMinInr: policy.sarvamCostPerMinInr,
+      telephonyCostPerMinInr: policy.telephonyCostPerMinInr,
+    },
+    daily,
+    monthly: {
+      ...monthly,
+      avg_cost_per_candidate_inr: avgCostPerCandidate,
+    },
+    recentCalls,
+  });
+}
+
+export default async function handler(req, res) {
+  const origin = req.headers?.origin || req.headers?.Origin || '*';
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  if (origin !== '*') {
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-Requested-With, Range, X-Sarvam-Hook-Secret'
+  );
+
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+
+  try {
+    const { route, id } = parseRoute(req);
+
+    switch (route) {
+      case 'start':
+        return await handleStart(req, res);
+      case 'on-start':
+        return await handleOnStart(req, res);
+      case 'webhook':
+        return await handleWebhook(req, res);
+      case 'usage':
+        return await handleUsage(req, res);
+      case 'consent':
+        return await handleConsentUpdate(req, res);
+      case 'detail':
+        if (req.method !== 'GET') throw new HttpError(405, 'Method Not Allowed.');
+        return await handleGetDetail(req, res, id, req.query?.sync === '1');
+      case 'sync':
+        if (req.method !== 'POST') throw new HttpError(405, 'Method Not Allowed.');
+        return await handleGetDetail(req, res, id, true);
+      case 'transcript':
+        return await handleGetTranscript(req, res, id);
+      case 'recording':
+        return await handleRecording(req, res, id);
+      case 'review':
+        return await handleReview(req, res, id);
+      case 'candidate-list':
+        return await handleCandidateList(req, res, id);
+      default:
+        return res.status(404).json({ success: false, error: 'AI Screening endpoint not found.' });
+    }
+  } catch (err) {
+    const statusCode = Number(err?.statusCode) || 500;
+    if (statusCode >= 500) {
+      console.error('[AI Screening API Error]:', err);
+    } else if (statusCode === 422) {
+      console.warn(`[AI Screening API Error (${statusCode})]:`, err?.message || 'Validation error');
+    }
+    return res.status(statusCode).json({
+      success: false,
+      code: err?.code || 'INTERNAL_ERROR',
+      error: err?.message || 'Internal Server Error',
+      ...(err?.missingKeys ? { missingKeys: err.missingKeys } : {}),
+    });
+  }
+}

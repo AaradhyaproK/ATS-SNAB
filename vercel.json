@@ -5,6 +5,50 @@
       "destination": "/api/jobs?jobId=:jobId"
     },
     {
+      "source": "/api/ai-screening/start",
+      "destination": "/api/ai-screening?route=start"
+    },
+    {
+      "source": "/api/ai-screening/on-start",
+      "destination": "/api/ai-screening?route=on-start"
+    },
+    {
+      "source": "/api/ai-screening/webhook",
+      "destination": "/api/ai-screening?route=webhook"
+    },
+    {
+      "source": "/api/ai-screening/usage",
+      "destination": "/api/ai-screening?route=usage"
+    },
+    {
+      "source": "/api/ai-screening/consent",
+      "destination": "/api/ai-screening?route=consent"
+    },
+    {
+      "source": "/api/ai-screening/:id/transcript",
+      "destination": "/api/ai-screening?route=transcript&id=:id"
+    },
+    {
+      "source": "/api/ai-screening/:id/recording",
+      "destination": "/api/ai-screening?route=recording&id=:id"
+    },
+    {
+      "source": "/api/ai-screening/:id/review",
+      "destination": "/api/ai-screening?route=review&id=:id"
+    },
+    {
+      "source": "/api/ai-screening/:id/sync",
+      "destination": "/api/ai-screening?route=sync&id=:id"
+    },
+    {
+      "source": "/api/ai-screening/:id",
+      "destination": "/api/ai-screening?route=detail&id=:id"
+    },
+    {
+      "source": "/api/candidates/:id/ai-screenings",
+      "destination": "/api/ai-screening?route=candidate-list&id=:id"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }

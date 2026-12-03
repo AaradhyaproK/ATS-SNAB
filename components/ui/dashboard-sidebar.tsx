@@ -12,6 +12,7 @@ import {
   UserPlus,
   Kanban,
   FileCheck,
+  PhoneCall,
 } from 'lucide-react';
 import { cn } from '../../lib/utils';
 
@@ -92,6 +93,13 @@ const recruiterNavGroups: NavGroupData[] = [
         icon: Archive,
         href: '/recruiter/resume-dump',
         match: (path) => path === '/recruiter/resume-dump',
+      },
+      {
+        id: 'ai-voice-screening',
+        title: 'AI Voice Screening',
+        icon: PhoneCall,
+        href: '/recruiter/ai-screening',
+        match: (path) => path === '/recruiter/ai-screening',
       },
     ],
   },

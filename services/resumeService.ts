@@ -27,6 +27,12 @@ export interface ResumeEducationEntry {
   year: string;
 }
 
+export interface ResumeProjectEntry {
+  name: string;
+  description: string;
+  technologies: string[];
+}
+
 export interface ParsedResumeProfile {
   name: string;
   email: string;
@@ -40,6 +46,7 @@ export interface ParsedResumeProfile {
   totalExperienceYears: number;
   skills: string[];
   experience: ResumeExperienceEntry[];
+  projects?: ResumeProjectEntry[];
   education: ResumeEducationEntry[];
   certifications: string[];
   languages: string[];
@@ -80,6 +87,11 @@ export interface ParsedResumeProfile {
   sector?: string;
   sectors?: string[];
   state?: string;
+  aiCallConsentStatus?: 'granted' | 'pending' | 'declined' | 'revoked';
+  aiCallConsentAt?: string;
+  aiCallConsentId?: string;
+  aiCallConsentMethod?: string;
+  preferredScreeningLanguage?: 'English' | 'Hindi' | 'Marathi';
   parsingMethod: 'deterministic' | 'hybrid';
   parserVersion: number;
 }
@@ -511,6 +523,21 @@ const extractSimpleListSection = (text: string, headings: RegExp, limit = 8) => 
   return uniqueStrings(section.split(/\r?\n|[,;|•·▪●]+/), limit);
 };
 
+const extractProjectsFromText = (text: string): ResumeProjectEntry[] => {
+  const section = extractSection(text, /^(?:key\s+|academic\s+|personal\s+|major\s+)?projects?\s*:?$/i);
+  if (!section) return [];
+  return section
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[-•·▪●\d.)\s]+/, '').trim())
+    .filter((line) => line.length >= 6)
+    .slice(0, 5)
+    .map((line) => ({
+      name: line.slice(0, 120),
+      description: line.length > 120 ? line.slice(0, 260) : '',
+      technologies: extractSkillSignals(line).slice(0, 6),
+    }));
+};
+
 export const deterministicParse = (text: string, fallbackFileName: string): ParsedResumeProfile => {
   const cleanText = normalizeWhitespace(text.replace(/[•·▪●]/g, '\n• '));
   const name = extractName(cleanText, fallbackFileName);
@@ -537,6 +564,7 @@ export const deterministicParse = (text: string, fallbackFileName: string): Pars
     totalExperienceYears: extractExperienceYears(cleanText),
     skills: sanitizeDomainSkills(extractSkillSignals(cleanText)),
     experience: [],
+    projects: extractProjectsFromText(cleanText),
     education: extractEducation(cleanText),
     certifications: extractSimpleListSection(cleanText, /^(certifications?|courses?)\s*:?$/i),
     languages: extractSimpleListSection(cleanText, /^languages?\s*:?$/i, 6),
@@ -559,6 +587,7 @@ interface AIResumeProfile {
   totalExperienceYears?: unknown;
   skills?: unknown;
   experience?: unknown;
+  projects?: unknown;
   education?: unknown;
   certifications?: unknown;
   languages?: unknown;
@@ -598,6 +627,21 @@ const parseAIEducation = (value: unknown): ResumeEducationEntry[] => {
       year: safeString(record.year, 30),
     };
   }).filter((item) => item.degree || item.institution);
+};
+
+const parseAIProjects = (value: unknown): ResumeProjectEntry[] => {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 6).map((item) => {
+    if (typeof item === 'string') {
+      return { name: safeString(item, 140), description: '', technologies: [] };
+    }
+    const record = item && typeof item === 'object' ? item as Record<string, unknown> : {};
+    return {
+      name: safeString(record.name || record.title, 140),
+      description: safeString(record.description || record.summary, 300),
+      technologies: uniqueStrings(Array.isArray(record.technologies) ? record.technologies.map((s) => canonicalizeSkill(String(s))) : [], 8),
+    };
+  }).filter((item) => item.name || item.description);
 };
 
 import { resolveStrictListedCity, isLocationMatching } from '../data/maharashtraCities';
@@ -839,10 +883,11 @@ RULES FOR HIGH ACCURACY ANALYSIS:
 3. "currentTitle": Extract the candidate's exact role/designation (e.g. Full Stack Developer, Software Engineer, Data Scientist, Civil Engineer). Avoid generic titles like "engg" if a specific title is present.
 4. "education": Extract all degrees, institutions, specializations (e.g. B.Tech / B.E. - Computer Science & Engineering (CSE)), and pass-out years.
 5. "experience": Extract work history with title, company, dates, highlights, and technologies used.
+6. "projects": Extract up to 5 key candidate projects (name, brief description, technologies). Never invent projects not present in the resume.
 totalExperienceYears must be a number.
 
 Return ONLY valid JSON matching this exact structure:
-{"name":"","email":"","phone":"","gender":"","location":"","currentTitle":"","summary":"","totalExperienceYears":0,"skills":[],"experience":[{"title":"","company":"","startDate":"","endDate":"","highlights":[],"skills":[]}],"education":[{"degree":"","institution":"","year":""}],"certifications":[],"languages":[],"keywords":[],"linkedinUrl":"","portfolioUrl":""}
+{"name":"","email":"","phone":"","gender":"","location":"","currentTitle":"","summary":"","totalExperienceYears":0,"skills":[],"experience":[{"title":"","company":"","startDate":"","endDate":"","highlights":[],"skills":[]}],"projects":[{"name":"","description":"","technologies":[]}],"education":[{"degree":"","institution":"","year":""}],"certifications":[],"languages":[],"keywords":[],"linkedinUrl":"","portfolioUrl":""}
 
 RESUME TEXT:
 ${text.slice(0, 20_000)}`;
@@ -917,6 +962,7 @@ ${text.slice(0, 20_000)}`;
       totalExperienceYears: expToUse,
       skills: finalSkills,
       experience: aiExperience,
+      projects: parseAIProjects(ai.projects).length ? parseAIProjects(ai.projects) : (fallback.projects || []),
       education: parseAIEducation(ai.education).length ? parseAIEducation(ai.education) : fallback.education,
       certifications: uniqueStrings(Array.isArray(ai.certifications) ? ai.certifications : fallback.certifications, 12),
       languages: uniqueStrings(Array.isArray(ai.languages) ? ai.languages : fallback.languages, 8),

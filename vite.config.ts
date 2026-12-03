@@ -37,6 +37,11 @@ function localServerlessPlugin(env: Record<string, string>): Plugin {
           handlerModule = await import('./api/bedrock.js');
         } else if (pathname === '/api/deepgram' || pathname === '/api/deepgram-tts' || pathname === '/api/deepgram-transcribe') {
           handlerModule = await import('./api/deepgram.js');
+        } else if (
+          pathname.startsWith('/api/ai-screening') ||
+          /^\/api\/candidates\/[^/]+\/ai-screenings$/.test(pathname)
+        ) {
+          handlerModule = await import('./api/ai-screening.js');
         }
 
         if (!handlerModule || !handlerModule.default) {
@@ -65,17 +70,19 @@ function localServerlessPlugin(env: Record<string, string>): Plugin {
           return this;
         };
 
-        // Parse JSON body for POST/PUT requests
+        // Parse JSON body for POST/PUT/PATCH requests while preserving rawBuffer for HMAC webhooks
         let body: any = {};
-        if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') {
+        let rawBody: Buffer | undefined;
+        if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
           try {
             const chunks: Buffer[] = [];
             for await (const chunk of req) {
               chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
             }
-            const rawBody = Buffer.concat(chunks).toString('utf-8');
-            if (rawBody) {
-              body = JSON.parse(rawBody);
+            rawBody = Buffer.concat(chunks);
+            const rawStr = rawBody.toString('utf-8');
+            if (rawStr) {
+              body = JSON.parse(rawStr);
             }
           } catch (e) {
             body = {};
@@ -84,6 +91,7 @@ function localServerlessPlugin(env: Record<string, string>): Plugin {
 
         const customReq = Object.assign(req, {
           body,
+          rawBody,
           query: Object.fromEntries(urlObj.searchParams.entries())
         });
 

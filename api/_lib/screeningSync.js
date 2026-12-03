@@ -1,0 +1,431 @@
+import { getServerTimestamp } from './firebaseServer.js';
+import {
+  fetchSarvamAttempts,
+  fetchSarvamInteractions,
+  fetchSarvamTranscript,
+  fetchSarvamRecording,
+  normalizeSarvamTranscriptTurns,
+  enrichTranscriptTranslations,
+} from './sarvamClient.js';
+import { uploadPrivateWavRecording } from './s3PrivateStorage.js';
+import {
+  extractStructuredScreeningResult,
+  createEmptyExtractedAnswers,
+} from './questionGenerator.js';
+import {
+  getScreeningPolicyConfig,
+  computeEstimatedCostInr,
+  computeNextRetryDelayMs,
+  incrementUsageCounters,
+} from './screeningPolicy.js';
+
+export function mapSarvamStatus(rawStatus, durationSeconds = 0, finalVars = {}, rawPayload = {}) {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  const consentDeclined =
+    finalVars?.recording_consent_confirmed === false ||
+    String(finalVars?.recording_consent_confirmed || '').toLowerCase() === 'false' ||
+    String(finalVars?.call_outcome || '').toLowerCase() === 'consent_declined';
+
+  if (consentDeclined) {
+    return 'consent_declined';
+  }
+
+  if (['connected', 'completed', 'answered', 'success'].includes(s)) {
+    const disconnectReason = String(
+      rawPayload?.disconnect_reason ||
+        rawPayload?.completion_status ||
+        finalVars?.call_completion_status ||
+        ''
+    ).toLowerCase();
+    if (
+      disconnectReason.includes('dropped') ||
+      disconnectReason.includes('disconnected') ||
+      disconnectReason.includes('incomplete')
+    ) {
+      return 'disconnected';
+    }
+    return 'completed';
+  }
+
+  if (['no_answer', 'no-answer', 'unanswered', 'ring_timeout', 'not_answered'].includes(s)) {
+    return 'no_answer';
+  }
+  if (['busy', 'user_busy', 'line_busy'].includes(s)) {
+    return 'busy';
+  }
+  if (['failed', 'error', 'rejected', 'invalid_number', 'cancelled', 'canceled'].includes(s)) {
+    return 'failed';
+  }
+  if (['in_progress', 'in-progress', 'ongoing', 'ringing', 'initiated', 'queued'].includes(s)) {
+    return s.replace('-', '_');
+  }
+
+  if (durationSeconds > 0) {
+    return 'completed';
+  }
+
+  return 'failed';
+}
+
+export function isConnectedCallStatus(status) {
+  return ['completed', 'connected', 'disconnected', 'consent_declined'].includes(
+    String(status || '').toLowerCase()
+  );
+}
+
+export async function processCompletedOrUpdatedAttempt({
+  db,
+  screeningDocRef,
+  screeningData,
+  sarvamPayload,
+  allowShortRecordingWait = true,
+}) {
+  const policy = getScreeningPolicyConfig();
+  const finalVars =
+    sarvamPayload?.final_agent_variables ||
+    sarvamPayload?.agent_variables ||
+    screeningData.final_agent_variables ||
+    {};
+
+  const interactionId =
+    sarvamPayload?.interaction_id || screeningData.sarvam_interaction_id || null;
+
+  const rawDuration =
+    sarvamPayload?.duration ??
+    sarvamPayload?.duration_in_seconds ??
+    screeningData.call_duration ??
+    0;
+  const callDuration = Math.max(0, Number(rawDuration) || 0);
+
+  const rawStatus =
+    sarvamPayload?.status ||
+    sarvamPayload?.connectivity_status ||
+    sarvamPayload?.completion_status ||
+    screeningData.call_status;
+
+  let callStatus = mapSarvamStatus(rawStatus, callDuration, finalVars, sarvamPayload);
+  const connected = isConnectedCallStatus(callStatus);
+
+  // 1. Resolve transcript (prefer Analytics API when interaction_id is present; fallback to webhook turns)
+  let rawTurns = Array.isArray(sarvamPayload?.interaction_transcript)
+    ? sarvamPayload.interaction_transcript
+    : Array.isArray(sarvamPayload?.transcript)
+      ? sarvamPayload.transcript
+      : [];
+
+  if (connected && interactionId) {
+    try {
+      const apiTranscript = await fetchSarvamTranscript(interactionId);
+      if (apiTranscript.ready && Array.isArray(apiTranscript.data?.messages)) {
+        rawTurns = apiTranscript.data.messages;
+      } else if (apiTranscript.ready && Array.isArray(apiTranscript.data?.transcript)) {
+        rawTurns = apiTranscript.data.transcript;
+      }
+    } catch (err) {
+      console.warn('[ScreeningSync] Transcript fetch warning:', err?.message);
+    }
+  }
+
+  let transcriptTurns =
+    rawTurns.length > 0
+      ? normalizeSarvamTranscriptTurns(rawTurns)
+      : Array.isArray(screeningData.transcript_json)
+        ? screeningData.transcript_json
+        : [];
+
+  if (transcriptTurns.length > 0) {
+    transcriptTurns = await enrichTranscriptTranslations(
+      transcriptTurns,
+      screeningData.language || 'English'
+    );
+  }
+
+  // Detect mid-call disconnect when candidate spoke briefly and most questions went unanswered
+  if (
+    callStatus === 'completed' &&
+    Array.isArray(screeningData.questions_json) &&
+    screeningData.questions_json.length >= 6 &&
+    transcriptTurns.filter((t) => t.speaker === 'candidate').length > 0 &&
+    transcriptTurns.filter((t) => t.speaker === 'candidate').length <= 2 &&
+    callDuration < 60
+  ) {
+    callStatus = 'disconnected';
+  }
+
+  // Detect dominant conversation language from transcript turns
+  const detectedLangTurn = transcriptTurns.find((t) => t.speaker === 'candidate' && t.language);
+  const detectedLanguage =
+    detectedLangTurn?.language ||
+    finalVars?.preferred_language ||
+    screeningData.detected_language ||
+    screeningData.language ||
+    null;
+
+  // 2. Extract structured answers & summary (never fabricates answers if not connected)
+  let extractedAnswers = screeningData.extracted_answers_json || null;
+  let screeningSummary = screeningData.screening_summary || '';
+  let structuredSummary = screeningData.structured_summary_json || null;
+
+  if (!connected || transcriptTurns.length > 0 || !extractedAnswers) {
+    const extraction = await extractStructuredScreeningResult({
+      callStatus,
+      transcriptTurns,
+      finalAgentVariables: finalVars,
+      questions: screeningData.questions_json || [],
+      candidateContext: screeningData.sanitized_context_json || {},
+      preferredLanguage: detectedLanguage || screeningData.language,
+    });
+    extractedAnswers = extraction.extractedAnswers;
+    screeningSummary = extraction.screeningSummary;
+    structuredSummary = extraction.structuredSummary;
+  }
+
+  // 3. Retrieve and privately store WAV recording ONLY if call was connected and interaction_id exists
+  let recordingStorageKey = screeningData.recording_storage_key || null;
+  let recordingStatus = screeningData.recording_status || 'pending';
+  let recordingDurationSeconds = screeningData.recording_duration_seconds || null;
+  let recordingSizeBytes = screeningData.recording_size_bytes || null;
+  let recordingChannels = screeningData.recording_channels || null;
+  let recordingSha256 = screeningData.recording_sha256 || null;
+  let recordingRetryCount = Number(screeningData.recording_retry_count || 0);
+  let recordingNextRetryAtMs = screeningData.recording_next_retry_at_ms || null;
+  let recordingRetentionUntil = screeningData.recording_retention_until || null;
+  let recordingError = null;
+
+  if (!connected || !interactionId) {
+    recordingStatus = 'not_applicable';
+    recordingNextRetryAtMs = null;
+  } else if (recordingStorageKey && recordingStatus === 'available') {
+    // Already downloaded & stored safely
+  } else if (recordingStatus === 'deleted') {
+    // Respect authorized deletion
+  } else {
+    try {
+      let rec = await fetchSarvamRecording(interactionId);
+
+      // Brief inline retry if Sarvam is still finalizing stitched WAV audio
+      if (!rec.ready && allowShortRecordingWait) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+        rec = await fetchSarvamRecording(interactionId);
+      }
+
+      if (rec.ready && rec.buffer) {
+        const stored = await uploadPrivateWavRecording({
+          teamId: screeningData.team_id || screeningData.recruiter_id,
+          screeningId: screeningDocRef.id,
+          interactionId,
+          buffer: rec.buffer,
+        });
+        recordingStorageKey = stored.storageKey;
+        recordingStatus = 'available';
+        recordingDurationSeconds = stored.durationSeconds ?? (callDuration || null);
+        recordingSizeBytes = stored.byteSize;
+        recordingChannels = stored.channels;
+        recordingSha256 = stored.sha256;
+        recordingNextRetryAtMs = null;
+        recordingRetentionUntil = new Date(
+          Date.now() + policy.retentionDays * 24 * 60 * 60 * 1000
+        ).toISOString();
+      } else {
+        recordingRetryCount += 1;
+        if (recordingRetryCount >= policy.maxRecordingRetries) {
+          recordingStatus = 'failed';
+          recordingNextRetryAtMs = null;
+          recordingError = `Recording not ready after ${recordingRetryCount} retrieval attempts (HTTP ${rec.status || 404}).`;
+        } else {
+          recordingStatus = 'processing';
+          recordingNextRetryAtMs = Date.now() + computeNextRetryDelayMs(recordingRetryCount - 1);
+        }
+      }
+    } catch (err) {
+      console.warn('[ScreeningSync] Recording retrieval error:', err?.message);
+      recordingRetryCount += 1;
+      recordingError = err?.message || 'Recording fetch failed.';
+      if (recordingRetryCount >= policy.maxRecordingRetries) {
+        recordingStatus = 'failed';
+        recordingNextRetryAtMs = null;
+      } else {
+        recordingStatus = 'processing';
+        recordingNextRetryAtMs = Date.now() + computeNextRetryDelayMs(recordingRetryCount - 1);
+      }
+    }
+  }
+
+  // 4. Cost & usage accounting (idempotent via usage_recorded flag)
+  const cost = computeEstimatedCostInr(connected ? callDuration : 0);
+  const shouldRecordUsage =
+    !screeningData.usage_finalized &&
+    !['initiated', 'ringing', 'in_progress', 'queued'].includes(callStatus);
+
+  const updatePayload = {
+    sarvam_interaction_id: interactionId,
+    call_status: callStatus,
+    call_duration: callDuration,
+    call_started_at:
+      sarvamPayload?.started_at ||
+      sarvamPayload?.start_datetime ||
+      screeningData.call_started_at ||
+      null,
+    call_ended_at:
+      sarvamPayload?.ended_at ||
+      sarvamPayload?.end_datetime ||
+      screeningData.call_ended_at ||
+      new Date().toISOString(),
+    failure_reason: sarvamPayload?.failure_reason || screeningData.failure_reason || null,
+    detected_language: detectedLanguage,
+    transcript_json: transcriptTurns,
+    final_agent_variables: finalVars,
+    extracted_answers_json: extractedAnswers || createEmptyExtractedAnswers(detectedLanguage),
+    screening_summary: screeningSummary,
+    structured_summary_json: structuredSummary,
+    recording_storage_key: recordingStorageKey,
+    recording_status: recordingStatus,
+    recording_duration_seconds: recordingDurationSeconds,
+    recording_size_bytes: recordingSizeBytes,
+    recording_channels: recordingChannels,
+    recording_sha256: recordingSha256,
+    recording_retry_count: recordingRetryCount,
+    recording_next_retry_at_ms: recordingNextRetryAtMs,
+    recording_retention_until: recordingRetentionUntil,
+    recording_error: recordingError,
+    estimated_cost_inr: cost.totalCostInr,
+    estimated_cost_breakdown: cost,
+    ...(shouldRecordUsage ? { usage_finalized: true } : {}),
+    updated_at: getServerTimestamp(),
+    updated_at_ms: Date.now(),
+  };
+
+  await screeningDocRef.set(updatePayload, { merge: true });
+
+  if (shouldRecordUsage && screeningData.team_id) {
+    await incrementUsageCounters(db, screeningData.team_id, {
+      callsConnected: connected ? 1 : 0,
+      callsFailed: connected ? 0 : 1,
+      durationSeconds: connected ? callDuration : 0,
+      estimatedCostInr: cost.totalCostInr,
+    }).catch((err) => console.warn('[ScreeningSync] Usage update warning:', err?.message));
+  }
+
+  return {
+    id: screeningDocRef.id,
+    ...screeningData,
+    ...updatePayload,
+  };
+}
+
+export async function syncScreeningWithSarvamIfNeeded(db, screeningDoc, forceSync = false) {
+  const data = screeningDoc.data();
+  if (!data) return null;
+
+  const status = String(data.call_status || '').toLowerCase();
+  const recStatus = String(data.recording_status || '').toLowerCase();
+  const nowMs = Date.now();
+
+  const needsCallSync =
+    forceSync ||
+    (['initiated', 'ringing', 'in_progress', 'queued'].includes(status) &&
+      nowMs - (data.updated_at_ms || data.created_at_ms || 0) >= 8_000);
+
+  const needsRecordingRetry =
+    isConnectedCallStatus(status) &&
+    data.sarvam_interaction_id &&
+    recStatus === 'processing' &&
+    (forceSync || !data.recording_next_retry_at_ms || nowMs >= data.recording_next_retry_at_ms);
+
+  if (!needsCallSync && !needsRecordingRetry) {
+    return { id: screeningDoc.id, ...data };
+  }
+
+  // Case A: We already have interaction_id and only need recording/transcript retry
+  if (needsRecordingRetry && !needsCallSync) {
+    return await processCompletedOrUpdatedAttempt({
+      db,
+      screeningDocRef: screeningDoc.ref,
+      screeningData: data,
+      sarvamPayload: {
+        interaction_id: data.sarvam_interaction_id,
+        status: data.call_status,
+        duration: data.call_duration,
+        final_agent_variables: data.final_agent_variables,
+      },
+      allowShortRecordingWait: false,
+    });
+  }
+
+  // Case B: Poll Sarvam Analytics attempts/interactions if webhook hasn't arrived yet
+  try {
+    const createdMs = data.created_at_ms || nowMs - 3600_000;
+    const startIso = new Date(createdMs - 120_000).toISOString();
+    const endIso = new Date(nowMs + 120_000).toISOString();
+
+    const attemptsRes = await fetchSarvamAttempts({
+      startDatetime: startIso,
+      endDatetime: endIso,
+      page: 1,
+      pageSize: 50,
+    });
+    const items = Array.isArray(attemptsRes?.items)
+      ? attemptsRes.items
+      : Array.isArray(attemptsRes)
+        ? attemptsRes
+        : [];
+
+    const matchedAttempt = items.find(
+      (item) => item?.attempt_id && item.attempt_id === data.sarvam_attempt_id
+    );
+
+    if (!matchedAttempt) {
+      return { id: screeningDoc.id, ...data };
+    }
+
+    const attemptStatus = String(
+      matchedAttempt.connectivity_status || matchedAttempt.status || ''
+    ).toLowerCase();
+
+    if (!attemptStatus || ['initiated', 'ringing', 'in_progress', 'queued'].includes(attemptStatus)) {
+      return { id: screeningDoc.id, ...data };
+    }
+
+    let matchedInteraction = null;
+    if (matchedAttempt.interaction_id) {
+      try {
+        const interRes = await fetchSarvamInteractions({
+          startDatetime: startIso,
+          endDatetime: endIso,
+          includeTranscript: true,
+        });
+        const interItems = Array.isArray(interRes?.items) ? interRes.items : [];
+        matchedInteraction =
+          interItems.find((it) => it.interaction_id === matchedAttempt.interaction_id) || null;
+      } catch {
+        // Proceed with attempt record alone
+      }
+    }
+
+    return await processCompletedOrUpdatedAttempt({
+      db,
+      screeningDocRef: screeningDoc.ref,
+      screeningData: data,
+      sarvamPayload: {
+        attempt_id: matchedAttempt.attempt_id,
+        interaction_id: matchedAttempt.interaction_id || null,
+        status: matchedAttempt.connectivity_status || matchedAttempt.status,
+        duration:
+          matchedInteraction?.duration_in_seconds ??
+          matchedAttempt.duration ??
+          matchedAttempt.duration_in_seconds ??
+          0,
+        failure_reason: matchedAttempt.failure_reason || null,
+        final_agent_variables:
+          matchedInteraction?.final_agent_variables ||
+          matchedInteraction?.agent_variables ||
+          null,
+        interaction_transcript: matchedInteraction?.transcript || null,
+      },
+      allowShortRecordingWait: false,
+    });
+  } catch (err) {
+    console.warn('[ScreeningSync] Analytics sync warning:', err?.message);
+    return { id: screeningDoc.id, ...data };
+  }
+}

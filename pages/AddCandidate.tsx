@@ -110,7 +110,8 @@ export const AddCandidate: React.FC = () => {
     currentSalary: '',
     expectedSalary: '',
     summary: '',
-    notes: ''
+    notes: '',
+    preferredScreeningLanguage: 'English' as 'English' | 'Hindi' | 'Marathi',
   });
   const [manualFile, setManualFile] = useState<File | null>(null);
   const [isManualSaving, setIsManualSaving] = useState(false);
@@ -269,7 +270,9 @@ export const AddCandidate: React.FC = () => {
           location: parsedCandidate.location || parsedCandidate.city || '',
           city: parsedCandidate.location || parsedCandidate.city || '',
           departments: parsedCandidate.department ? [parsedCandidate.department] : [],
-          sectors: parsedCandidate.sector ? [parsedCandidate.sector] : []
+          sectors: parsedCandidate.sector ? [parsedCandidate.sector] : [],
+          preferredScreeningLanguage: parsedCandidate.preferredScreeningLanguage || 'English',
+          aiCallConsentStatus: parsedCandidate.aiCallConsentStatus || 'pending',
         },
         resumeText: rawResumeText,
         resumeUrl: finalResumeUrl,
@@ -376,6 +379,8 @@ export const AddCandidate: React.FC = () => {
         currentSalary: manualForm.currentSalary.trim(),
         expectedSalary: manualForm.expectedSalary.trim(),
         noticePeriod: manualForm.noticePeriod.trim(),
+        preferredScreeningLanguage: manualForm.preferredScreeningLanguage,
+        aiCallConsentStatus: 'pending',
         parsingMethod: 'deterministic',
         parserVersion: 1
       };
@@ -1322,6 +1327,26 @@ export const AddCandidate: React.FC = () => {
               </div>
 
               {/* Notes */}
+              <div>
+                <label className="text-[10px] uppercase font-bold tracking-wider text-[#73766C] block mb-1.5">
+                  Preferred AI Screening Language
+                </label>
+                <select
+                  value={manualForm.preferredScreeningLanguage}
+                  onChange={(e) =>
+                    setManualForm({
+                      ...manualForm,
+                      preferredScreeningLanguage: e.target.value as 'English' | 'Hindi' | 'Marathi',
+                    })
+                  }
+                  className="h-9 w-full sm:w-64 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] px-3 text-xs text-[#111215] outline-none focus:border-[#111215] focus:bg-white cursor-pointer"
+                >
+                  <option value="English">English</option>
+                  <option value="Hindi">Hindi</option>
+                  <option value="Marathi">Marathi</option>
+                </select>
+              </div>
+
               <div>
                 <label className="text-[10px] uppercase font-bold tracking-wider text-[#73766C] block mb-1.5">
                   Recruiter Remarks / Candidate Summary

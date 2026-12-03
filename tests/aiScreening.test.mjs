@@ -1,0 +1,501 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+import {
+  normalizePhoneToE164,
+  normalizeSarvamLanguage,
+  createSarvamOutboundCall,
+  verifySarvamWebhookSignature,
+  normalizeSarvamTranscriptTurns,
+} from '../api/_lib/sarvamClient.js';
+import {
+  buildSanitizedScreeningContext,
+  generatePersonalizedScreeningQuestions,
+  buildSarvamAgentVariables,
+  extractStructuredScreeningResult,
+} from '../api/_lib/questionGenerator.js';
+import {
+  computeEstimatedCostInr,
+  computeNextRetryDelayMs,
+  validateCallEligibility,
+} from '../api/_lib/screeningPolicy.js';
+import {
+  mapSarvamStatus,
+  isConnectedCallStatus,
+  processCompletedOrUpdatedAttempt,
+} from '../api/_lib/screeningSync.js';
+import { canAccessRecord } from '../api/_lib/firebaseServer.js';
+import { parseWavMetadata } from '../api/_lib/s3PrivateStorage.js';
+
+function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const dataSize = Math.floor(byteRate * durationSec);
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE((channels * bitsPerSample) / 8, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataSize, 40);
+  return buf;
+}
+
+function createInMemoryDb(initialCollections = {}) {
+  const store = new Map();
+  for (const [col, docs] of Object.entries(initialCollections)) {
+    const colMap = new Map();
+    for (const [id, data] of Object.entries(docs)) {
+      colMap.set(id, { ...data });
+    }
+    store.set(col, colMap);
+  }
+
+  const ensureCol = (col) => {
+    if (!store.has(col)) store.set(col, new Map());
+    return store.get(col);
+  };
+
+  const makeSnap = (col, id) => {
+    const data = ensureCol(col).get(id);
+    return {
+      id,
+      exists: Boolean(data),
+      data: () => (data ? { ...data } : undefined),
+      ref: {
+        id,
+        set: async (payload, opts) => {
+          const map = ensureCol(col);
+          const prev = map.get(id) || {};
+          map.set(id, opts?.merge ? { ...prev, ...payload } : { ...payload });
+        },
+        delete: async () => {
+          ensureCol(col).delete(id);
+        },
+      },
+    };
+  };
+
+  return {
+    _store: store,
+    collection(col) {
+      return {
+        doc: (id) => ({
+          id,
+          get: async () => makeSnap(col, id),
+          set: async (payload, opts) => {
+            const map = ensureCol(col);
+            const prev = map.get(id) || {};
+            map.set(id, opts?.merge ? { ...prev, ...payload } : { ...payload });
+          },
+          delete: async () => {
+            ensureCol(col).delete(id);
+          },
+        }),
+        add: async (payload) => {
+          const id = `auto_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+          ensureCol(col).set(id, { ...payload });
+          return { id };
+        },
+        where(field, op, value) {
+          const filters = [{ field, op, value }];
+          const queryObj = {
+            where(f2, op2, v2) {
+              filters.push({ field: f2, op: op2, value: v2 });
+              return queryObj;
+            },
+            limit() {
+              return queryObj;
+            },
+            get: async () => {
+              const map = ensureCol(col);
+              const docs = [];
+              for (const [id, docData] of map.entries()) {
+                const match = filters.every((f) => f.op === '==' && docData[f.field] === f.value);
+                if (match) docs.push(makeSnap(col, id));
+              }
+              return { empty: docs.length === 0, docs };
+            },
+          };
+          return queryObj;
+        },
+      };
+    },
+    async runTransaction(fn) {
+      const tx = {
+        get: async (ref) => ref.get(),
+        set: (ref, payload, opts) => ref.set(payload, opts),
+      };
+      return await fn(tx);
+    },
+  };
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Scenarios 1, 2, 3: English, Hindi, Marathi language normalization & transcripts
+// ──────────────────────────────────────────────────────────────────────────────
+test('Scenarios 1-3: Supports English, Hindi, and Marathi language config & transcript normalization', () => {
+  assert.deepEqual(normalizeSarvamLanguage('English'), { label: 'English', code: 'en-IN' });
+  assert.deepEqual(normalizeSarvamLanguage('hindi'), { label: 'Hindi', code: 'hi-IN' });
+  assert.deepEqual(normalizeSarvamLanguage('mr-IN'), { label: 'Marathi', code: 'mr-IN' });
+
+  const turns = normalizeSarvamTranscriptTurns([
+    { turn_id: 1, role: 'assistant', content: 'नमस्कार, मी InterviewXpert मधून बोलत आहे.', language_name: 'Marathi' },
+    { turn_id: 2, role: 'user', content: 'हो, मला ४ वर्षांचा अनुभव आहे.', language_name: 'Marathi' },
+    { turn_id: 3, role: 'user', content: 'मेरा notice period 30 days है।', language_name: 'Hindi' },
+  ]);
+
+  assert.equal(turns.length, 3);
+  assert.equal(turns[0].speaker, 'ai');
+  assert.equal(turns[1].speaker, 'candidate');
+  assert.equal(turns[1].language, 'Marathi');
+  assert.equal(turns[2].language, 'Hindi');
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Scenarios 4, 5, 6: Experience levels (2y, 8y) & missing resume grounding
+// ──────────────────────────────────────────────────────────────────────────────
+test('Scenarios 4-6: Grounded question generation for 2y, 8y, and missing resume without fabrication', async () => {
+  const prevBedrock = process.env.ANTHROPIC_API_KEY;
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.BEDROCK_API_KEY;
+
+  try {
+    const job = {
+      id: 'job_react',
+      title: 'Senior React Developer',
+      companyName: 'Acme Digital',
+      skills: ['React', 'Next.js', 'TypeScript', 'MongoDB'],
+      minExperience: 4,
+      location: 'Pune',
+      description: 'Build performant Next.js applications and resilient REST integrations.',
+    };
+
+    // 2 years experience
+    const cand2y = {
+      id: 'c_2y',
+      name: 'Rohan Sharma',
+      email: 'rohan@example.com',
+      phone: '9876543210',
+      totalExperienceYears: 2,
+      currentTitle: 'Frontend Developer',
+      currentCompanyName: 'PixelWorks',
+      skills: ['React', 'TypeScript'],
+      projects: [{ name: 'E-commerce Checkout Flow', description: 'Built payment retry state' }],
+    };
+    const res2y = await generatePersonalizedScreeningQuestions(cand2y, job, 'English');
+    assert.ok(res2y.questions.length >= 6);
+    assert.ok(res2y.questions.some((q) => q.question.includes('PixelWorks')));
+    assert.ok(res2y.questions.some((q) => q.question.includes('E-commerce Checkout Flow')));
+    assert.ok(res2y.questions.some((q) => q.category === 'notice_period'));
+    assert.ok(res2y.questions.some((q) => q.category === 'current_location'));
+    assert.ok(res2y.questions.some((q) => q.category === 'salary_expectation'));
+
+    // 8 years experience
+    const cand8y = {
+      id: 'c_8y',
+      name: 'Meera Kulkarni',
+      totalExperienceYears: 8,
+      currentTitle: 'Staff Frontend Engineer',
+      currentCompanyName: 'CloudScale India',
+      skills: ['React', 'Next.js', 'TypeScript'],
+    };
+    const res8y = await generatePersonalizedScreeningQuestions(cand8y, job, 'Marathi');
+    assert.ok(res8y.questions.some((q) => q.question.includes('CloudScale India')));
+
+    // Missing resume info (Scenario 6) - must NOT invent companies or projects
+    const candMissing = {
+      id: 'c_missing',
+      name: 'Anita Verma',
+      phone: '9876543211',
+      skills: [],
+      resumeText: '',
+    };
+    const resMissing = await generatePersonalizedScreeningQuestions(candMissing, job, 'Hindi');
+    assert.equal(resMissing.context.resume_analysis_status, 'missing');
+    assert.ok(resMissing.questions.length >= 6);
+    assert.ok(!resMissing.questions.some((q) => /ABC|Google|Microsoft/i.test(q.question)));
+
+    // Privacy check: buildSarvamAgentVariables must NEVER leak full email or raw PII
+    const vars = buildSarvamAgentVariables({
+      screeningId: 'scr_1',
+      ctx: res2y.context,
+      questions: res2y.questions,
+      preferredLanguage: 'English',
+      maxDurationSeconds: 420,
+    });
+    assert.equal(vars.candidate_email, undefined);
+    assert.ok(!JSON.stringify(vars).includes('rohan@example.com'));
+  } finally {
+    if (prevBedrock) process.env.ANTHROPIC_API_KEY = prevBedrock;
+  }
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Scenarios 7, 8, 9: No answer, consent rejected, mid-call disconnect
+// ──────────────────────────────────────────────────────────────────────────────
+test('Scenarios 7-9: Handles no_answer, consent_declined, and mid-call disconnect without fabricating answers', async () => {
+  // Scenario 7: Candidate does not answer
+  const noAnsDb = createInMemoryDb({
+    ai_screenings: {
+      scr_noans: {
+        id: 'scr_noans',
+        team_id: 'team_1',
+        recruiter_id: 'rec_1',
+        call_status: 'initiated',
+        recording_status: 'pending',
+        questions_json: [{ id: 'q1', category: 'experience', question: 'Tell me about your work?' }],
+      },
+    },
+  });
+
+  const noAnsDoc = await noAnsDb.collection('ai_screenings').doc('scr_noans').get();
+  const updatedNoAns = await processCompletedOrUpdatedAttempt({
+    db: noAnsDb,
+    screeningDocRef: noAnsDoc.ref,
+    screeningData: noAnsDoc.data(),
+    sarvamPayload: {
+      attempt_id: 'att_noans',
+      status: 'no_answer',
+      interaction_id: null,
+      duration: 0,
+    },
+    allowShortRecordingWait: false,
+  });
+  assert.equal(updatedNoAns.call_status, 'no_answer');
+  assert.equal(updatedNoAns.recording_status, 'not_applicable');
+  assert.equal(updatedNoAns.extracted_answers_json.notice_period, null);
+
+  // Scenario 8: Candidate rejects recording consent on call
+  const declinedStatus = mapSarvamStatus('connected', 18, {
+    recording_consent_confirmed: false,
+    call_outcome: 'consent_declined',
+  });
+  assert.equal(declinedStatus, 'consent_declined');
+
+  const declinedExtract = await extractStructuredScreeningResult({
+    callStatus: 'consent_declined',
+    transcriptTurns: [{ turn_id: 1, speaker: 'candidate', original_text: 'No, I do not want recording.' }],
+    finalAgentVariables: { recording_consent_confirmed: false },
+    questions: [],
+    candidateContext: {},
+    preferredLanguage: 'English',
+  });
+  assert.equal(declinedExtract.extractedAnswers.notice_period, null);
+  assert.equal(declinedExtract.extractedAnswers.salary_expectation, null);
+
+  // Scenario 9: Candidate disconnects mid-call
+  const disconnectedStatus = mapSarvamStatus('connected', 45, {}, { disconnect_reason: 'caller_disconnected' });
+  assert.equal(disconnectedStatus, 'disconnected');
+  assert.equal(isConnectedCallStatus('disconnected'), true);
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Scenario 10: Webhook HMAC verification & duplicate delivery idempotency
+// ──────────────────────────────────────────────────────────────────────────────
+test('Scenario 10: Verifies Sarvam HMAC-SHA256 webhook signature and rejects tampered payloads', () => {
+  const secret = 'whsec_test_secret_123456';
+  const ts = String(Math.floor(Date.now() / 1000));
+  const rawBody = Buffer.from(
+    JSON.stringify({ attempt_id: 'att_1', status: 'connected', interaction_id: '20261203/abc' }),
+    'utf8'
+  );
+
+  const hex = crypto
+    .createHmac('sha256', secret)
+    .update(Buffer.concat([Buffer.from(`${ts}.`, 'utf8'), rawBody]))
+    .digest('hex');
+
+  const validRes = verifySarvamWebhookSignature({
+    rawBodyBuffer: rawBody,
+    signatureHeader: `sha256=${hex}`,
+    timestampHeader: ts,
+    secret,
+  });
+  assert.equal(validRes.valid, true);
+
+  const invalidRes = verifySarvamWebhookSignature({
+    rawBodyBuffer: Buffer.from('{"tampered":true}', 'utf8'),
+    signatureHeader: `sha256=${hex}`,
+    timestampHeader: ts,
+    secret,
+  });
+  assert.equal(invalidRes.valid, false);
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Scenario 11: Recording delayed backoff & WAV header verification
+// ──────────────────────────────────────────────────────────────────────────────
+test('Scenario 11: Computes controlled exponential backoff for delayed recordings and parses dual-channel WAV metadata', () => {
+  assert.equal(computeNextRetryDelayMs(0), 15_000);
+  assert.equal(computeNextRetryDelayMs(1), 45_000);
+  assert.equal(computeNextRetryDelayMs(2), 120_000);
+  assert.equal(computeNextRetryDelayMs(3), 300_000);
+  assert.equal(computeNextRetryDelayMs(4), 600_000);
+
+  const wavBuf = createMockWavBuffer(4, 2, 16000);
+  const meta = parseWavMetadata(wavBuf);
+  assert.equal(meta.isWav, true);
+  assert.equal(meta.channels, 2);
+  assert.equal(meta.sampleRate, 16000);
+  assert.equal(meta.durationSeconds, 4);
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Scenario 12: Authorization, consent gate, duplicate prevention & cost controls
+// ──────────────────────────────────────────────────────────────────────────────
+test('Scenario 12 & Security: Blocks cross-recruiter access, missing consent, invalid phone, and duplicate calls', async () => {
+  const screening = {
+    id: 'scr_99',
+    recruiter_id: 'rec_owner_1',
+    team_id: 'team_alpha',
+  };
+
+  assert.equal(
+    canAccessRecord({ uid: 'rec_owner_1', teamId: 'team_alpha', isAdmin: false }, screening),
+    true
+  );
+  assert.equal(
+    canAccessRecord({ uid: 'rec_teammate', teamId: 'team_alpha', isAdmin: false }, screening),
+    true
+  );
+  assert.equal(
+    canAccessRecord({ uid: 'rec_other', teamId: 'team_beta', isAdmin: false }, screening),
+    false
+  );
+  assert.equal(
+    canAccessRecord({ uid: 'admin_1', teamId: 'admin_team', isAdmin: true }, screening),
+    true
+  );
+
+  // Phone normalization
+  assert.equal(normalizePhoneToE164('9876543210'), '+919876543210');
+  assert.equal(normalizePhoneToE164('09876543210'), '+919876543210');
+  assert.equal(normalizePhoneToE164('12345'), null);
+
+  // Eligibility blocks without consent and duplicate calls
+  const db = createInMemoryDb({
+    ai_screenings: {
+      scr_active: {
+        id: 'scr_active',
+        candidate_id: 'cand_dup',
+        job_id: 'job_1',
+        call_status: 'in_progress',
+        created_at_ms: Date.now(),
+      },
+    },
+  });
+
+  await assert.rejects(
+    validateCallEligibility({
+      db,
+      actor: { uid: 'rec_1', teamId: 'team_1' },
+      candidate: { id: 'cand_1', name: 'No Consent', phone: '9876543210', aiCallConsentStatus: 'pending' },
+      candidateId: 'cand_1',
+      job: { id: 'job_1', title: 'React Dev' },
+      jobId: 'job_1',
+    }),
+    (err) => err.code === 'CONSENT_REQUIRED'
+  );
+
+  await assert.rejects(
+    validateCallEligibility({
+      db,
+      actor: { uid: 'rec_1', teamId: 'team_1' },
+      candidate: { id: 'cand_dup', name: 'Active Call', phone: '9876543210', aiCallConsentStatus: 'granted' },
+      candidateId: 'cand_dup',
+      job: { id: 'job_1', title: 'React Dev' },
+      jobId: 'job_1',
+    }),
+    (err) => err.code === 'DUPLICATE_ACTIVE_CALL'
+  );
+
+  // Cost estimation
+  const cost = computeEstimatedCostInr(125); // 3 billable minutes
+  assert.equal(cost.billableMinutes, 3);
+  assert.ok(cost.totalCostInr > 0);
+});
+
+test('Scenario 13: Sarvam outbound payload includes webhook_config.url and surfaces 422 details cleanly', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+    SARVAM_WEBHOOK_ID: process.env.SARVAM_WEBHOOK_ID,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'app_1';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918064265512';
+  process.env.SARVAM_WEBHOOK_ID = 'wh_123';
+
+  let sentBody = null;
+  try {
+    global.fetch = async (_url, opts) => {
+      sentBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ attempt_id: 'att_success_1' }),
+      };
+    };
+
+    const res = await createSarvamOutboundCall({
+      candidatePhone: '9876543210',
+      agentVariables: { candidate_name: 'Aaradhya' },
+      webhookUrl: 'https://www.interviewxpert.in/api/ai-screening/webhook',
+      metadata: { screening_id: 'scr_test_1' },
+    });
+
+    assert.equal(res.attemptId, 'att_success_1');
+    assert.equal(sentBody.webhook_config.url, 'https://www.interviewxpert.in/api/ai-screening/webhook');
+    assert.equal(sentBody.webhook_config.webhook_id, undefined);
+    assert.equal(sentBody.user_config.user_phone_number, '+919876543210');
+
+    global.fetch = async () => ({
+      ok: false,
+      status: 422,
+      text: async () =>
+        JSON.stringify({
+          error: {
+            message: '(422) Invalid Parameter',
+            type: 'invalid_parameter',
+            code: 422,
+            data: { details: 'app_config.agent_variables: Invalid parameter details' },
+          },
+        }),
+    });
+
+    await assert.rejects(
+      createSarvamOutboundCall({
+        candidatePhone: '9876543210',
+        agentVariables: {},
+        webhookUrl: 'https://www.interviewxpert.in/api/ai-screening/webhook',
+      }),
+      (err) => err.statusCode === 422 && err.message.includes('Invalid parameter details')
+    );
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

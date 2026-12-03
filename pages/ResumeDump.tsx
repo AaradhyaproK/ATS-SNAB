@@ -25,6 +25,9 @@ import { logTeamActivity } from '../services/auditService';
 import { dedupeCandidatesByIdentity } from '../services/candidateIdentity';
 import { deleteFileFromS3ByUrl } from '../services/s3Service';
 import { MorphResumeModal } from '../components/MorphResumeModal';
+import { CandidateAiVoiceScreeningSection } from '../components/aiscreening/CandidateAiVoiceScreeningSection';
+import { AiScreeningTab } from '../components/aiscreening/AiScreeningTab';
+import { AiScreeningRecord } from '../types';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `//unpkg.com/pdfjs-dist@${pdfjsLib.version}/build/pdf.worker.min.mjs`;
 
@@ -618,7 +621,16 @@ const ResumeDump: React.FC = () => {
   const [dateFilter, setDateFilter] = useState<string>('all');
   const [showMoreFilters, setShowMoreFilters] = useState<boolean>(false);
   const [skillsPanelCandidate, setSkillsPanelCandidate] = useState<ResumeDumpCandidate | null>(null);
+  const [skillsPanelTab, setSkillsPanelTab] = useState<'profile' | 'ai_screening'>('profile');
+  const [selectedAiScreeningId, setSelectedAiScreeningId] = useState<string | undefined>(undefined);
+  const [panelAiScreenings, setPanelAiScreenings] = useState<AiScreeningRecord[]>([]);
   const [previewResumeCandidate, setPreviewResumeCandidate] = useState<ResumeDumpCandidate | null>(null);
+
+  useEffect(() => {
+    setSkillsPanelTab('profile');
+    setSelectedAiScreeningId(undefined);
+    setPanelAiScreenings([]);
+  }, [skillsPanelCandidate?.id]);
   const [morphResumeCandidate, setMorphResumeCandidate] = useState<ResumeDumpCandidate | null>(null);
 
   // Strict Mandatory AI Criteria Checkmarks
@@ -3475,8 +3487,96 @@ const ResumeDump: React.FC = () => {
                 </div>
               </div>
 
+              {/* Tabs Header */}
+              <div className="flex items-center gap-4 px-6 border-b border-gray-200 dark:border-white/[0.08] bg-white dark:bg-[#0c0c0e]" role="tablist" aria-label="Candidate Profile Sections">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={skillsPanelTab === 'profile'}
+                  onClick={() => setSkillsPanelTab('profile')}
+                  className={`py-2.5 text-xs font-bold border-b-2 transition-colors cursor-pointer ${
+                    skillsPanelTab === 'profile'
+                      ? 'border-emerald-600 text-emerald-600 dark:text-emerald-400'
+                      : 'border-transparent text-gray-500 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Candidate Profile &amp; Resume
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={skillsPanelTab === 'ai_screening'}
+                  onClick={() => setSkillsPanelTab('ai_screening')}
+                  className={`py-2.5 text-xs font-bold border-b-2 flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    skillsPanelTab === 'ai_screening'
+                      ? 'border-emerald-600 text-emerald-600 dark:text-emerald-400'
+                      : 'border-transparent text-gray-500 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Phone size={12} />
+                  <span>AI Screening</span>
+                  {panelAiScreenings.length > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                      {panelAiScreenings.length}
+                    </span>
+                  )}
+                </button>
+              </div>
+
               {/* Modal Body */}
               <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+                {skillsPanelTab === 'ai_screening' ? (
+                  <AiScreeningTab
+                    candidateId={skillsPanelCandidate.id}
+                    candidateEmail={skillsPanelCandidate.email}
+                    jobId={selectedJobId !== 'all' ? selectedJobId : undefined}
+                    initialScreeningId={selectedAiScreeningId}
+                    initialScreenings={panelAiScreenings}
+                  />
+                ) : (
+                  <>
+                <CandidateAiVoiceScreeningSection
+                  candidate={{
+                    id: skillsPanelCandidate.id,
+                    name: skillsPanelCandidate.name,
+                    email: skillsPanelCandidate.email,
+                    phone: skillsPanelCandidate.phone,
+                    experienceYears: skillsPanelCandidate.totalExperienceYears ?? null,
+                    currentRole: skillsPanelCandidate.currentTitle,
+                    currentCompany: (skillsPanelCandidate as any).currentCompanyName || '',
+                    skills: skillsPanelCandidate.skills,
+                    resumeText: skillsPanelCandidate.resumeText,
+                    summary: skillsPanelCandidate.summary,
+                    aiCallConsentStatus: (skillsPanelCandidate as any).aiCallConsentStatus,
+                    preferredScreeningLanguage: (skillsPanelCandidate as any).preferredScreeningLanguage,
+                  }}
+                  job={
+                    selectedJobId !== 'all'
+                      ? (() => {
+                          const found = jobs.find((j) => j.id === selectedJobId);
+                          return found
+                            ? {
+                                id: found.id,
+                                title: found.title || found.jobTitle || 'Role',
+                                companyName: found.companyName || found.company,
+                                location: found.location,
+                              }
+                            : null;
+                        })()
+                      : null
+                  }
+                  availableJobs={jobs.map((j) => ({
+                    id: j.id,
+                    title: j.title || j.jobTitle || 'Role',
+                    companyName: j.companyName || j.company,
+                    location: j.location,
+                  }))}
+                  onScreeningsUpdated={setPanelAiScreenings}
+                  onOpenResultsTab={(screeningId) => {
+                    setSelectedAiScreeningId(screeningId);
+                    setSkillsPanelTab('ai_screening');
+                  }}
+                />
                 {/* 4 Primary Highlight Cards */}
                 <div className="grid gap-3 grid-cols-2 lg:grid-cols-4">
                   <div className="rounded-xl border border-gray-200 dark:border-white/[0.11] bg-slate-50/70 dark:bg-white/[0.025] p-3.5">
@@ -3674,6 +3774,8 @@ const ResumeDump: React.FC = () => {
                       ))}
                     </div>
                   </div>
+                )}
+                  </>
                 )}
               </div>
 

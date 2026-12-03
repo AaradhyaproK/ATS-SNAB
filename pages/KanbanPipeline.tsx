@@ -20,6 +20,9 @@ import {
   JobMatchResult,
   CandidateMatchProfile,
 } from '../services/jobMatchService';
+import { CandidateAiVoiceScreeningSection } from '../components/aiscreening/CandidateAiVoiceScreeningSection';
+import { AiScreeningTab } from '../components/aiscreening/AiScreeningTab';
+import { AiScreeningRecord } from '../types';
 import {
   Kanban,
   Briefcase,
@@ -197,7 +200,14 @@ export default function KanbanPipeline() {
 
   // Sideway Candidate Detail Drawer State
   const [selectedDrawerCandidate, setSelectedDrawerCandidate] = useState<PipelineCandidate | null>(null);
-  const [drawerActiveTab, setDrawerActiveTab] = useState<'profile' | 'resume'>('profile');
+  const [drawerActiveTab, setDrawerActiveTab] = useState<'profile' | 'resume' | 'ai_screening'>('profile');
+  const [selectedAiScreeningId, setSelectedAiScreeningId] = useState<string | undefined>(undefined);
+  const [drawerAiScreenings, setDrawerAiScreenings] = useState<AiScreeningRecord[]>([]);
+
+  useEffect(() => {
+    setSelectedAiScreeningId(undefined);
+    setDrawerAiScreenings([]);
+  }, [selectedDrawerCandidate?.id]);
 
   // Client Shortlist Review Link State
   const [clientShortlistUrl, setClientShortlistUrl] = useState<string>('');
@@ -1878,18 +1888,68 @@ export default function KanbanPipeline() {
                   <span className="size-1.5 rounded-full bg-emerald-500" />
                 )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => setDrawerActiveTab('ai_screening')}
+                className={`py-2.5 px-3 text-xs font-semibold border-b-2 transition-colors flex items-center gap-1.5 cursor-pointer ${
+                  drawerActiveTab === 'ai_screening'
+                    ? 'border-emerald-600 text-emerald-600 dark:text-emerald-400'
+                    : 'border-transparent text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
+                }`}
+              >
+                <Phone size={13} />
+                <span>AI Screening</span>
+                {drawerAiScreenings.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                    {drawerAiScreenings.length}
+                  </span>
+                )}
+              </button>
             </div>
 
             {/* Drawer Body Content */}
             <div
               className={`flex-1 min-h-0 flex flex-col ${
-                drawerActiveTab === 'profile'
+                drawerActiveTab === 'profile' || drawerActiveTab === 'ai_screening'
                   ? 'overflow-y-auto p-6 space-y-5 scrollbar-thin'
                   : 'overflow-hidden p-4 space-y-2.5'
               }`}
             >
-              {drawerActiveTab === 'profile' ? (
+              {drawerActiveTab === 'ai_screening' ? (
+                <AiScreeningTab
+                  candidateId={selectedDrawerCandidate.candidateId || selectedDrawerCandidate.id}
+                  candidateEmail={selectedDrawerCandidate.candidateEmail}
+                  jobId={selectedDrawerCandidate.jobId}
+                  initialScreeningId={selectedAiScreeningId}
+                  initialScreenings={drawerAiScreenings}
+                />
+              ) : drawerActiveTab === 'profile' ? (
                 <>
+                  <CandidateAiVoiceScreeningSection
+                    candidate={{
+                      id: selectedDrawerCandidate.candidateId || selectedDrawerCandidate.id,
+                      name: selectedDrawerCandidate.candidateName,
+                      email: selectedDrawerCandidate.candidateEmail,
+                      phone: selectedDrawerCandidate.candidatePhone,
+                      experienceYears: selectedDrawerCandidate.experience,
+                      currentRole: selectedDrawerCandidate.jobTitle,
+                      skills: selectedDrawerCandidate.skills,
+                      summary: selectedDrawerCandidate.summary,
+                      aiCallConsentStatus: (selectedDrawerCandidate as any).aiCallConsentStatus,
+                      preferredScreeningLanguage: (selectedDrawerCandidate as any).preferredScreeningLanguage,
+                    }}
+                    job={{
+                      id: selectedDrawerCandidate.jobId,
+                      title: selectedDrawerCandidate.jobTitle,
+                      companyName: selectedDrawerCandidate.companyName,
+                    }}
+                    onScreeningsUpdated={setDrawerAiScreenings}
+                    onOpenResultsTab={(screeningId) => {
+                      setSelectedAiScreeningId(screeningId);
+                      setDrawerActiveTab('ai_screening');
+                    }}
+                  />
                   {/* ── CLIENT REVIEW PORTAL FEEDBACK CARD ── */}
                   {(() => {
                     const clientFeedbackData = clientDecisionsMap.get(selectedDrawerCandidate.candidateEmail?.toLowerCase()) || clientDecisionsMap.get(selectedDrawerCandidate.id);

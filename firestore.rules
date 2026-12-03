@@ -1,14 +1,255 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model (AI Voice Screening & Consent Extensions)
+// ===============================================================
+//
+// Collection: ai_screenings/{screeningId}
+//   - Written exclusively by authenticated Vercel backend via Firebase Admin SDK.
+//   - Key authorization fields:
+//       - recruiter_id: string (required, initiating recruiter UID)
+//       - team_id: string (required, primary recruiter / team UID)
+//   - Contains candidate PII, transcripts, extracted answers, cost data, and private S3 keys.
+//
+// Collection: ai_screening_webhook_events/{eventId}
+//   - Written exclusively by server webhook handler via Firebase Admin SDK.
+//   - Contains raw Sarvam webhook payloads and signature verification audit metadata.
+//
+// Collection: ai_screening_locks/{lockId}
+//   - Server-only atomic duplicate-call lock documents. Never readable or writable by clients.
+//
+// Collection: ai_screening_usage/{usageId} & ai_screening_usage_daily/{usageId}
+//   - Written exclusively by server accounting transactions via Firebase Admin SDK.
+//   - Key authorization field:
+//       - team_id: string (required, primary recruiter / team UID)
+//
+// Collection: candidateConsents/{consentId}
+//   - Created by public/unauthenticated candidates (services/candidateConsent.ts) or Admin SDK.
+//   - Immutable once created (client updates/deletes denied).
+//   - Required fields on client create:
+//       - interviewId: string | null
+//       - interviewTitle: string (<= 300 chars)
+//       - candidateName: string (1..200 chars)
+//       - candidateEmail: string (valid email, 3..320 chars)
+//       - acceptedItemIds: list (1..10 allowed consent item IDs)
+//       - acceptedAll: bool (true)
+//       - consentVersion: string (1..64 chars)
+//       - consentMethod: string (1..100 chars)
+//       - status: string ('accepted')
+//       - acceptedAt: timestamp
+//       - createdAt: timestamp (== request.time)
+//   - Optional fields on client create (used by recordCandidateAiVoiceConsent):
+//       - consentId, consentType, aiVoiceCallConsent, candidatePhone,
+//         preferredLanguage, ipAddress, isoTimestamp
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
     function isAdmin() {
-      return request.auth != null && (
-        request.auth.token.email == 'admin@snab.co.in' ||
-        (request.auth.token.email != null && request.auth.token.email.matches('.*admin.*')) ||
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      return isAuthenticated() && (
+        ('email' in request.auth.token && (
+          request.auth.token.email == 'admin@snab.co.in' ||
+          (request.auth.token.email != null && request.auth.token.email.matches('.*admin.*'))
+        )) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', null) == 'admin')
       );
+    }
+
+    function hasUserDoc() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function getUserRole() {
+      return hasUserDoc() ? getUserDoc().get('role', null) : null;
+    }
+
+    function isApprovedRecruiter() {
+      return isAuthenticated() &&
+        getUserRole() == 'recruiter' &&
+        getUserDoc().get('adminVerified', true) != false &&
+        getUserDoc().get('accountStatus', 'active') != 'disabled';
+    }
+
+    function isUserInTeam(teamId) {
+      return teamId is string && teamId.size() > 0 && (
+        teamId == request.auth.uid ||
+        (hasUserDoc() && (
+          getUserDoc().get('teamId', null) == teamId ||
+          getUserDoc().get('parentRecruiterId', null) == teamId ||
+          getUserDoc().get('primaryRecruiterUID', null) == teamId
+        ))
+      );
+    }
+
+    function isTeamAuthorized() {
+      return resource != null && (
+        ('recruiter_id' in resource.data &&
+         resource.data.recruiter_id is string &&
+         resource.data.recruiter_id.size() > 0 &&
+         resource.data.recruiter_id == request.auth.uid) ||
+        ('team_id' in resource.data &&
+         isUserInTeam(resource.data.team_id))
+      );
+    }
+
+    function isTeamUsageAuthorized() {
+      return resource != null &&
+        'team_id' in resource.data &&
+        resource.data.team_id != null &&
+        isUserInTeam(resource.data.team_id);
+    }
+
+    function isInterviewOwnedByTeam(interviewData) {
+      return ('recruiterUID' in interviewData && interviewData.recruiterUID == request.auth.uid) ||
+             ('recruiterId' in interviewData && interviewData.recruiterId == request.auth.uid) ||
+             ('teamId' in interviewData && isUserInTeam(interviewData.teamId)) ||
+             ('recruiterUID' in interviewData && isUserInTeam(interviewData.recruiterUID));
+    }
+
+    function isConsentTeamAuthorized() {
+      return resource != null && (
+        ('teamId' in resource.data && isUserInTeam(resource.data.teamId)) ||
+        ('team_id' in resource.data && isUserInTeam(resource.data.team_id)) ||
+        ('documentedByUid' in resource.data &&
+         resource.data.documentedByUid is string &&
+         resource.data.documentedByUid == request.auth.uid) ||
+        ('interviewId' in resource.data &&
+         resource.data.interviewId is string &&
+         resource.data.interviewId.size() > 0 &&
+         exists(/databases/$(database)/documents/interviews/$(resource.data.interviewId)) &&
+         isInterviewOwnedByTeam(get(/databases/$(database)/documents/interviews/$(resource.data.interviewId)).data))
+      );
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 3 &&
+        email.size() <= 320 &&
+        email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$');
+    }
+
+    function isValidCandidateConsentCreate(consentId) {
+      let data = request.resource.data;
+      return hasOnlyAllowedFields([
+               'consentId',
+               'consentType',
+               'aiVoiceCallConsent',
+               'interviewId',
+               'interviewTitle',
+               'candidateName',
+               'candidateEmail',
+               'candidatePhone',
+               'preferredLanguage',
+               'ipAddress',
+               'acceptedItemIds',
+               'acceptedAll',
+               'consentVersion',
+               'consentMethod',
+               'status',
+               'acceptedAt',
+               'createdAt',
+               'isoTimestamp'
+             ]) &&
+             hasRequiredFields([
+               'interviewId',
+               'interviewTitle',
+               'candidateName',
+               'candidateEmail',
+               'acceptedItemIds',
+               'acceptedAll',
+               'consentVersion',
+               'consentMethod',
+               'status',
+               'acceptedAt',
+               'createdAt'
+             ]) &&
+             (!('consentId' in data) || (
+               data.consentId is string &&
+               data.consentId == consentId &&
+               data.consentId.size() > 0 &&
+               data.consentId.size() <= 128
+             )) &&
+             (!('consentType' in data) || (
+               data.consentType is string &&
+               data.consentType in ['ai_voice_screening', 'interview_onboarding']
+             )) &&
+             (!('aiVoiceCallConsent' in data) || data.aiVoiceCallConsent is bool) &&
+             (data.interviewId == null || (
+               data.interviewId is string &&
+               data.interviewId.size() > 0 &&
+               data.interviewId.size() <= 128
+             )) &&
+             data.interviewTitle is string &&
+             data.interviewTitle.size() <= 300 &&
+             data.candidateName is string &&
+             data.candidateName.size() > 0 &&
+             data.candidateName.size() <= 200 &&
+             isValidEmail(data.candidateEmail) &&
+             (!('candidatePhone' in data) || (
+               data.candidatePhone is string &&
+               data.candidatePhone.size() <= 40
+             )) &&
+             (!('preferredLanguage' in data) || (
+               data.preferredLanguage is string &&
+               data.preferredLanguage in ['English', 'Hindi', 'Marathi']
+             )) &&
+             (!('ipAddress' in data) || data.ipAddress == null || (
+               data.ipAddress is string &&
+               data.ipAddress.size() > 0 &&
+               data.ipAddress.size() <= 64 &&
+               data.ipAddress.matches('^[0-9a-fA-F:.]+$')
+             )) &&
+             data.acceptedItemIds is list &&
+             data.acceptedItemIds.size() >= 1 &&
+             data.acceptedItemIds.size() <= 10 &&
+             data.acceptedItemIds.hasOnly([
+               'continuous_recording',
+               'ai_processing',
+               'recruiting_company_sharing',
+               'ai_voice_call',
+               'call_recording'
+             ]) &&
+             data.acceptedAll is bool &&
+             data.acceptedAll == true &&
+             data.consentVersion is string &&
+             data.consentVersion.size() > 0 &&
+             data.consentVersion.size() <= 64 &&
+             data.consentMethod is string &&
+             data.consentMethod.size() > 0 &&
+             data.consentMethod.size() <= 100 &&
+             data.status is string &&
+             data.status == 'accepted' &&
+             data.acceptedAt is timestamp &&
+             data.createdAt is timestamp &&
+             data.createdAt == request.time &&
+             (!('isoTimestamp' in data) || (
+               data.isoTimestamp is string &&
+               data.isoTimestamp.size() <= 64
+             ));
     }
 
     // --- Users Collection Rules ---
@@ -55,8 +296,12 @@ service cloud.firestore {
 
     // --- Candidate Consent Receipts ---
     match /candidateConsents/{consentId} {
-      allow create: if true;
-      allow read: if request.auth != null;
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        (isApprovedRecruiter() && isConsentTeamAuthorized())
+      );
+      allow create: if isValidCandidateConsentCreate(consentId);
+      allow update, delete: if false;
     }
 
     // --- Profiles Collection Rules ---
@@ -243,6 +488,53 @@ service cloud.firestore {
     // --- Shared Company Rate Limits ---
     match /rateLimits/{rateLimitId} {
       allow read, write: if true;
+    }
+
+    // ===============================================================
+    // Sarvam AI Voice Screening Collections (Server-Authoritative)
+    // ===============================================================
+
+    // --- AI Voice Screening Records ---
+    match /ai_screenings/{screeningId} {
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        (getUserRole() == 'recruiter' && isApprovedRecruiter() && isTeamAuthorized())
+      );
+      allow write: if false;
+    }
+
+    // --- Sarvam Webhook Event Audit & Idempotency Store ---
+    match /ai_screening_webhook_events/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // --- Atomic Duplicate Call Locks (Server-Only) ---
+    match /ai_screening_locks/{lockId} {
+      allow read, write: if false;
+    }
+
+    // --- Monthly Team Usage & Cost Accounting ---
+    match /ai_screening_usage/{usageId} {
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        (isApprovedRecruiter() && isTeamUsageAuthorized())
+      );
+      allow write: if false;
+    }
+
+    // --- Daily Team Usage & Rate Accounting ---
+    match /ai_screening_usage_daily/{usageId} {
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        (isApprovedRecruiter() && isTeamUsageAuthorized())
+      );
+      allow write: if false;
+    }
+
+    // --- Explicit Default Deny ---
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

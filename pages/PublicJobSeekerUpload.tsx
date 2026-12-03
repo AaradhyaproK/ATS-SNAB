@@ -24,6 +24,7 @@ import { calculateJobMatchScore, JobMatchResult, CandidateMatchProfile } from '.
 import { FormattedJobDescription } from '../utils/jobDescriptionFormatter';
 import { splitEducationRequirements, checkSingleRequirementMatch, normalizeEducationToString } from '../utils/educationMatcher';
 import { ListenJDButton } from '../components/ListenJDButton';
+import { recordCandidateAiVoiceConsent } from '../services/candidateConsent';
 
 const matchExtractedLocationToPresentCity = (rawLocation: string): string => {
   if (!rawLocation || typeof rawLocation !== 'string') return '';
@@ -178,6 +179,8 @@ export default function PublicJobSeekerUpload() {
 
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [extraBioText, setExtraBioText] = useState('');
+  const [preferredScreeningLanguage, setPreferredScreeningLanguage] = useState<'English' | 'Hindi' | 'Marathi'>('English');
+  const [aiVoiceConsentAccepted, setAiVoiceConsentAccepted] = useState<boolean>(false);
 
   // Live Profile Completion Meter for Sidebar
   const profileCompletionScore = useMemo(() => {
@@ -1275,6 +1278,27 @@ export default function PublicJobSeekerUpload() {
       finalProfile.isPublicUpload = true;
       finalProfile.isPublicCandidate = true;
       finalProfile.isGlobalPublicCandidate = true;
+      finalProfile.preferredScreeningLanguage = preferredScreeningLanguage;
+      if (aiVoiceConsentAccepted) {
+        try {
+          const consentReceipt = await recordCandidateAiVoiceConsent({
+            candidateName: candidateName.trim(),
+            candidateEmail: candidateEmail.trim().toLowerCase(),
+            candidatePhone: candidatePhone.trim(),
+            preferredLanguage: preferredScreeningLanguage,
+            consentMethod: 'public_job_seeker_onboarding',
+          });
+          finalProfile.aiCallConsentStatus = 'granted';
+          finalProfile.aiCallConsentId = consentReceipt.consentId;
+          finalProfile.aiCallConsentAt = consentReceipt.acceptedAtIso;
+          finalProfile.aiCallConsentMethod = 'public_job_seeker_onboarding';
+        } catch (consentErr) {
+          console.warn('AI voice consent receipt save warning:', consentErr);
+          finalProfile.aiCallConsentStatus = 'pending';
+        }
+      } else {
+        finalProfile.aiCallConsentStatus = 'pending';
+      }
 
       await saveResumeDumpCandidate({
         recruiterUID: 'PUBLIC_JOB_SEEKER_POOL',
@@ -1361,6 +1385,8 @@ export default function PublicJobSeekerUpload() {
     setCandidateExpectedSalaryType('CTC');
     setSelectedFile(null);
     setExtraBioText('');
+    setPreferredScreeningLanguage('English');
+    setAiVoiceConsentAccepted(false);
     setExtractedSkills([]);
     setNewSkillInput('');
     setParsedProfileData(null);
@@ -2097,6 +2123,38 @@ export default function PublicJobSeekerUpload() {
                       placeholder="e.g. Looking for Full Stack Developer roles, open to hybrid or remote work..."
                       className="w-full p-3 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] text-xs font-medium text-[#111215] outline-none focus:ring-2 focus:ring-[#8FB305]/30 focus:border-[#111215] focus:bg-white transition-all placeholder-[#73766C]"
                     />
+
+                    {/* AI Voice Screening Language & Explicit Consent */}
+                    <div className="pt-3 border-t border-[#E4E7DC] space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <label htmlFor="public-preferred-language" className="text-xs font-bold text-[#111215]">
+                          Preferred Screening Call Language
+                        </label>
+                        <select
+                          id="public-preferred-language"
+                          value={preferredScreeningLanguage}
+                          onChange={(e) => setPreferredScreeningLanguage(e.target.value as 'English' | 'Hindi' | 'Marathi')}
+                          className="h-9 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] px-3 text-xs font-semibold text-[#111215] outline-none focus:border-[#111215] cursor-pointer"
+                        >
+                          <option value="English">English</option>
+                          <option value="Hindi">Hindi</option>
+                          <option value="Marathi">Marathi</option>
+                        </select>
+                      </div>
+
+                      <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={aiVoiceConsentAccepted}
+                          onChange={(e) => setAiVoiceConsentAccepted(e.target.checked)}
+                          className="mt-0.5 h-4 w-4 rounded border-[#CBD1C0] text-[#111215] focus:ring-[#8FB305]"
+                        />
+                        <span className="text-[11px] leading-relaxed text-[#575A51]">
+                          <strong className="text-[#111215]">AI Voice Screening &amp; Call Recording Consent (Optional):</strong>{' '}
+                          I agree to receive automated AI screening phone calls from InterviewXpert / recruiting teams regarding matching jobs, and I consent to the conversation being recorded and transcribed for hiring evaluation.
+                        </span>
+                      </label>
+                    </div>
                   </div>
 
                   {/* Sticky Floating Action Bar while scrolling - In Platform Lime/Light Theme */}

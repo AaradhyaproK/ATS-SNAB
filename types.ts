@@ -357,3 +357,148 @@ export interface VoiceInterviewResponse {
     detectedLanguage?: string;
   };
 }
+
+export type AiScreeningLanguage = 'English' | 'Hindi' | 'Marathi';
+
+export type AiScreeningCallStatus =
+  | 'initiated'
+  | 'ringing'
+  | 'in_progress'
+  | 'connected'
+  | 'completed'
+  | 'no_answer'
+  | 'busy'
+  | 'failed'
+  | 'consent_declined'
+  | 'disconnected';
+
+export type AiScreeningRecordingStatus =
+  | 'pending'
+  | 'processing'
+  | 'available'
+  | 'not_applicable'
+  | 'failed'
+  | 'deleted';
+
+export type AiScreeningRecruiterDecision =
+  | 'Shortlist'
+  | 'Needs review'
+  | 'Not proceeding'
+  | 'Schedule interview';
+
+export interface AiScreeningQuestionItem {
+  id: string;
+  category:
+    | 'experience'
+    | 'job_specific'
+    | 'notice_period'
+    | 'current_location'
+    | 'salary_expectation'
+    | 'interest_availability';
+  question: string;
+  grounded_in?: string;
+}
+
+export interface AiScreeningTranscriptTurn {
+  turn_id: number | string;
+  speaker: 'ai' | 'candidate';
+  original_text: string;
+  language?: string | null;
+  english_translation?: string | null;
+  timestamp?: string | null;
+}
+
+export interface AiScreeningQAPair {
+  question: string;
+  candidate_answer: string | null;
+  language?: string | null;
+  answered: boolean;
+}
+
+export interface AiScreeningExtractedAnswers {
+  notice_period: string | null;
+  current_location: string | null;
+  total_experience: string | null;
+  relevant_experience: string | null;
+  current_company: string | null;
+  technical_skills: string[];
+  project_experience: string[];
+  salary_expectation: string | null;
+  job_interest: string | null;
+  joining_availability: string | null;
+  preferred_language: string | null;
+  candidate_questions: string[];
+  screening_summary: string;
+  follow_up_required: boolean;
+  qa_pairs?: AiScreeningQAPair[];
+}
+
+export interface AiScreeningStructuredSummary {
+  candidate_experience_summary: string | null;
+  jd_relevance: string | null;
+  relevant_technical_experience: string | null;
+  missing_information: string[];
+  potential_follow_up_questions: string[];
+}
+
+export interface AiScreeningRecord {
+  id: string;
+  candidate_id: string;
+  candidate_email?: string;
+  candidate_name: string;
+  candidate_phone: string;
+  job_id: string;
+  job_title: string;
+  company_name?: string;
+  recruiter_id: string;
+  recruiter_name?: string;
+  team_id: string;
+  sarvam_attempt_id: string;
+  sarvam_interaction_id: string | null;
+  sarvam_agent_id: string;
+  sarvam_app_version?: number;
+  language: AiScreeningLanguage;
+  detected_language?: string | null;
+  max_duration_seconds?: number;
+  questions_json: AiScreeningQuestionItem[];
+  call_status: AiScreeningCallStatus;
+  call_duration: number;
+  call_started_at?: string | null;
+  call_ended_at?: string | null;
+  failure_reason?: string | null;
+  transcript_json: AiScreeningTranscriptTurn[];
+  extracted_answers_json: AiScreeningExtractedAnswers | null;
+  screening_summary: string;
+  structured_summary_json?: AiScreeningStructuredSummary | null;
+  has_recording?: boolean;
+  recording_status: AiScreeningRecordingStatus;
+  recording_duration_seconds?: number | null;
+  recording_size_bytes?: number | null;
+  recording_channels?: number | null;
+  recording_retention_until?: string | null;
+  recording_error?: string | null;
+  consent_status: 'granted' | 'pending' | 'declined' | 'revoked';
+  consent_record_id?: string | null;
+  recruiter_decision: AiScreeningRecruiterDecision | null;
+  recruiter_notes: string;
+  reviewed_by?: string | null;
+  reviewed_by_name?: string | null;
+  reviewed_at?: string | null;
+  estimated_cost_inr?: number;
+  estimated_cost_breakdown?: {
+    billableMinutes: number;
+    sarvamCostInr: number;
+    telephonyCostInr: number;
+    totalCostInr: number;
+  };
+  context_summary?: {
+    resume_analysis_status: 'analyzed' | 'partial' | 'missing';
+    total_experience_years: number | null;
+    current_role: string;
+    current_company: string;
+  } | null;
+  created_at?: any;
+  updated_at?: any;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+}

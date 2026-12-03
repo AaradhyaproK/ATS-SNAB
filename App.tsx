@@ -67,6 +67,7 @@ import CandidateInterviewFlow from './pages/Interview';
 import { CandidateVoiceInterview } from './pages/CandidateVoiceInterview';
 import { VoiceInterviewReport } from './pages/VoiceInterviewReport';
 import LiveVoiceInterview from './pages/LiveVoiceInterview';
+import RecruiterAiScreeningUsage from './pages/RecruiterAiScreeningUsage';
 import AssessmentResultReport from './pages/AssessmentResultReport';
 import { resolveJobOrInterviewDocument } from './services/jobResolutionService';
 import { doc, getDoc } from 'firebase/firestore';
@@ -468,6 +469,7 @@ const App: React.FC = () => {
               <Route path="recruiter/job/:jobId/edit" element={<ProtectedRoute role="recruiter"><EditJob /></ProtectedRoute>} />
               <Route path="recruiter/invites" element={<ProtectedRoute role="recruiter" loadingFallback={<RecruiterInterviewsSkeleton />}><InvitedCandidates /></ProtectedRoute>} />
               <Route path="recruiter/resume-dump" element={<ProtectedRoute role="recruiter" loadingFallback={<ResumeDumpSkeleton />}><ResumeDump /></ProtectedRoute>} />
+              <Route path="recruiter/ai-screening" element={<ProtectedRoute role="recruiter"><RecruiterAiScreeningUsage /></ProtectedRoute>} />
               <Route path="recruiter/interview/:interviewId" element={<ProtectedRoute role="recruiter" loadingFallback={<InterviewOverviewSkeleton />}><InterviewOverview /></ProtectedRoute>} />
               <Route path="recruiter/interview/:interviewId/overview" element={<ProtectedRoute role="recruiter" loadingFallback={<InterviewOverviewSkeleton />}><InterviewOverview /></ProtectedRoute>} />
               <Route path="recruiter/interview/:interviewId/responses" element={<ProtectedRoute role="recruiter" loadingFallback={<InterviewResponsesSkeleton />}><InterviewResponses /></ProtectedRoute>} />

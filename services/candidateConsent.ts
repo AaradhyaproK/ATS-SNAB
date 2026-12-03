@@ -92,3 +92,43 @@ export const saveCandidateConsent = async (
   sessionStorage.removeItem(sessionKey(interviewId));
   return pending.consentId;
 };
+
+export const recordCandidateAiVoiceConsent = async (params: {
+  candidateName: string;
+  candidateEmail: string;
+  candidatePhone: string;
+  preferredLanguage?: 'English' | 'Hindi' | 'Marathi';
+  jobId?: string;
+  jobTitle?: string;
+  consentMethod?: string;
+}) => {
+  const consentRef = doc(collection(db, 'candidateConsents'));
+  const ipAddress = typeof window !== 'undefined' ? await resolvePublicIp() : null;
+  const acceptedAtIso = new Date().toISOString();
+
+  await setDoc(consentRef, {
+    consentId: consentRef.id,
+    consentType: 'ai_voice_screening',
+    aiVoiceCallConsent: true,
+    interviewId: params.jobId || null,
+    interviewTitle: params.jobTitle || 'AI Voice Screening Pool',
+    candidateName: params.candidateName.trim().slice(0, 200),
+    candidateEmail: params.candidateEmail.trim().toLowerCase().slice(0, 320),
+    candidatePhone: params.candidatePhone.trim().slice(0, 40),
+    preferredLanguage: params.preferredLanguage || 'English',
+    ipAddress,
+    acceptedItemIds: ['ai_voice_call', 'call_recording', 'ai_processing', 'recruiting_company_sharing'],
+    acceptedAll: true,
+    consentVersion: CANDIDATE_CONSENT_VERSION,
+    consentMethod: params.consentMethod || 'candidate_onboarding_checkbox',
+    status: 'accepted',
+    acceptedAt: serverTimestamp(),
+    createdAt: serverTimestamp(),
+    isoTimestamp: acceptedAtIso,
+  });
+
+  return {
+    consentId: consentRef.id,
+    acceptedAtIso,
+  };
+};
