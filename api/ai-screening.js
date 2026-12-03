@@ -8,6 +8,7 @@ import {
 } from './_lib/firebaseServer.js';
 import {
   getSarvamConfig,
+  normalizePhoneToE164,
   normalizeSarvamLanguage,
   createSarvamOutboundCall,
   verifySarvamWebhookSignature,
@@ -478,6 +479,58 @@ async function handleStart(req, res) {
   }
 }
 
+export async function resolveOnStartScreeningDoc(db, body = {}, query = {}) {
+  const screeningId = String(body.screening_id || query?.screening_id || '').trim();
+  if (screeningId) {
+    const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
+    if (docSnap.exists) return docSnap;
+  }
+
+  const attemptId = String(body.attempt_id || query?.attempt_id || '').trim();
+  if (attemptId) {
+    const qSnap = await db
+      .collection('ai_screenings')
+      .where('sarvam_attempt_id', '==', attemptId)
+      .limit(1)
+      .get();
+    if (!qSnap.empty) return qSnap.docs[0];
+  }
+
+  const rawPhone =
+    body.user_identifier ||
+    body.user_phone_number ||
+    body.candidate_phone ||
+    body.phone_number ||
+    body.phone ||
+    query?.user_identifier ||
+    query?.phone ||
+    '';
+  const normalizedPhone = normalizePhoneToE164(String(rawPhone));
+  if (normalizedPhone) {
+    const qSnap = await db
+      .collection('ai_screenings')
+      .where('candidate_phone', '==', normalizedPhone)
+      .limit(10)
+      .get();
+
+    if (!qSnap.empty) {
+      const cutoffMs = Date.now() - 2 * 60 * 60 * 1000;
+      const sorted = qSnap.docs
+        .map((doc) => ({ doc, data: doc.data() || {} }))
+        .filter(({ data }) => (data.created_at_ms || 0) >= cutoffMs)
+        .sort((a, b) => {
+          const aActive = ['initiated', 'ringing', 'queued', 'in_progress'].includes(a.data.call_status) ? 1 : 0;
+          const bActive = ['initiated', 'ringing', 'queued', 'in_progress'].includes(b.data.call_status) ? 1 : 0;
+          if (bActive !== aActive) return bActive - aActive;
+          return (b.data.created_at_ms || 0) - (a.data.created_at_ms || 0);
+        });
+      if (sorted[0]) return sorted[0].doc;
+    }
+  }
+
+  return null;
+}
+
 async function handleOnStart(req, res) {
   if (req.method !== 'POST' && req.method !== 'GET') {
     throw new HttpError(405, 'Method Not Allowed.');
@@ -487,22 +540,7 @@ async function handleOnStart(req, res) {
   const db = getAdminDb();
   const { body } = req.method === 'POST' ? await readRequestBody(req) : { body: {} };
 
-  const screeningId = String(body.screening_id || req.query?.screening_id || '').trim();
-  const attemptId = String(body.attempt_id || req.query?.attempt_id || '').trim();
-
-  let snap = null;
-  if (screeningId) {
-    const docSnap = await db.collection('ai_screenings').doc(screeningId).get();
-    if (docSnap.exists) snap = docSnap;
-  } else if (attemptId) {
-    const qSnap = await db
-      .collection('ai_screenings')
-      .where('sarvam_attempt_id', '==', attemptId)
-      .limit(1)
-      .get();
-    if (!qSnap.empty) snap = qSnap.docs[0];
-  }
-
+  const snap = await resolveOnStartScreeningDoc(db, body, req.query);
   if (!snap) {
     throw new HttpError(404, 'Screening context not found for on-start hook.', 'SCREENING_NOT_FOUND');
   }
@@ -530,6 +568,8 @@ async function handleOnStart(req, res) {
   return res.status(200).json({
     success: true,
     ...vars,
+    user_name: vars.candidate_name,
+    resume_summary: data.sanitized_context_json?.resume_summary || '',
     agent_variables: vars,
   });
 }

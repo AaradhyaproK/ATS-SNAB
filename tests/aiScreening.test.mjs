@@ -27,6 +27,7 @@ import {
 } from '../api/_lib/screeningSync.js';
 import { canAccessRecord } from '../api/_lib/firebaseServer.js';
 import { parseWavMetadata } from '../api/_lib/s3PrivateStorage.js';
+import { resolveOnStartScreeningDoc } from '../api/ai-screening.js';
 
 function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
   const bitsPerSample = 16;
@@ -498,4 +499,30 @@ test('Scenario 13: Sarvam outbound payload includes webhook_config.url and surfa
       else process.env[k] = v;
     }
   }
+});
+
+test('Scenario 14: On-start hook resolves active screening via user_identifier phone fallback', async () => {
+  const now = Date.now();
+  const db = createInMemoryDb({
+    ai_screenings: {
+      scr_old: {
+        id: 'scr_old',
+        candidate_phone: '+919876543210',
+        call_status: 'completed',
+        created_at_ms: now - 300_000,
+      },
+      scr_active_latest: {
+        id: 'scr_active_latest',
+        candidate_phone: '+919876543210',
+        call_status: 'initiated',
+        created_at_ms: now - 15_000,
+      },
+    },
+  });
+
+  const matchedByPhone = await resolveOnStartScreeningDoc(db, { user_identifier: '9876543210' });
+  assert.equal(matchedByPhone?.id, 'scr_active_latest');
+
+  const matchedById = await resolveOnStartScreeningDoc(db, { screening_id: 'scr_old', user_identifier: '9876543210' });
+  assert.equal(matchedById?.id, 'scr_old');
 });
