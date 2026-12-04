@@ -20,6 +20,7 @@ import {
   Star,
   CheckCircle2,
   PhoneCall,
+  Globe,
   Gift
 } from 'lucide-react';
 
@@ -369,6 +370,10 @@ export const Pricing: React.FC = () => {
       a: 'AI Voice Webcam Interviews, coding tests, and MCQ technical assessments are offered as modular pay-per-candidate credits. This keeps our base ATS subscription ultra-affordable while allowing you to purchase interview evaluation credits only when you need them.'
     },
     {
+      q: 'How does Outbound AI Phone Call Screening work (Hindi / English / Marathi) and what does it cost?',
+      a: 'Our AI calls candidates directly on their phone, asks which language they prefer (English, Hindi, or Marathi), conducts a personalized 3- or 5-minute interview tailored to their resume and JD, saves the WAV recording and translated transcript, and generates a 10-point scorecard. Single 3-min calls are ₹29 (+ GST) and 5-min calls are ₹45 (+ GST); volume packs drop 3-min calls to ₹24.95 (₹499 for 20), ₹23.52 (₹1,999 for 85), or ₹21.73 (₹4,999 for 230). Missed or unanswered calls cost ₹0, and ₹0 WhatsApp Pre-Screens let you verify CTC, notice period, and location before dialing.'
+    },
+    {
       q: 'Do you offer special pricing for agencies and enterprise teams?',
       a: 'Yes! For recruitment agencies and larger corporate HR teams with 5+ recruiter seats, our Agency Package starts at ₹7,999/month for up to 5 seats on annual billing, with shared candidate pools, client review portals, priority onboarding, and custom workflows.'
     }
@@ -556,8 +561,126 @@ export const Pricing: React.FC = () => {
             Modular add-ons when you need them.
           </h2>
           <p className="text-xs sm:text-sm text-[#575A51] mt-1">
-            Keep your base ATS cost ultra-affordable, and pay only for high-speed WhatsApp triggers or on-demand AI Video Interviews.
+            Keep your base ATS cost ultra-affordable, and pay only for AI phone screening calls, WhatsApp workflows, or on-demand video interviews.
           </p>
+        </div>
+
+        {/* Featured Add-On: AI Outbound Phone Call Screening (Hin / Eng / Mar) */}
+        <div className="mb-8 rounded-3xl border-2 border-[#111215] bg-[#111215] text-white p-6 sm:p-8 shadow-xl relative overflow-hidden">
+          <div className="absolute -right-24 -top-24 size-72 rounded-full bg-[#D4F82C]/10 blur-3xl pointer-events-none" />
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start relative z-10">
+            <div className="lg:col-span-6 space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#D4F82C] text-[#111215] text-[10px] font-black uppercase tracking-wider">
+                  <PhoneCall size={12} />
+                  <span>AI Phone Call Screening</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-emerald-300 text-[10px] font-bold">
+                  <Globe size={11} />
+                  <span>English • हिन्दी • मराठी</span>
+                </span>
+                <span className="px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                  ₹0 Missed Call Charge
+                </span>
+              </div>
+
+              <h3 className="text-xl sm:text-2xl font-black tracking-tight text-white">
+                Outbound AI Calls That Screen Candidates on Phone in Eng, Hindi &amp; Marathi
+              </h3>
+              <p className="text-xs text-[#A1A79B] leading-relaxed">
+                AI dials candidates directly, asks which language they are comfortable speaking upfront, conducts a personalized resume + JD interview within a strict 3- or 5-min budget, saves full WAV recordings + translated transcripts, and generates a 10-point scorecard with a 1-click client share link.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 text-xs text-neutral-200">
+                {[
+                  'Full WAV audio recording + inline speed playback',
+                  'Native transcript + instant English translation',
+                  'Auto JD Match ≥60% & ₹0 WhatsApp CTC/Notice gate',
+                  'B2B GST Tax Invoice (18% GST ITC eligible)',
+                ].map((item, idx) => (
+                  <div key={idx} className="flex items-start gap-2">
+                    <CheckCircle2 size={14} className="text-[#D4F82C] shrink-0 mt-0.5" />
+                    <span>{item}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="lg:col-span-6 space-y-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {[
+                  {
+                    title: 'Pay-As-You-Go',
+                    price: '₹29',
+                    sub: 'per 3-min call',
+                    extra: '5-min: ₹45/call',
+                    badge: 'Single',
+                    highlight: false,
+                  },
+                  {
+                    title: 'Starter Pack',
+                    price: '₹499',
+                    sub: '20 calls (3-min)',
+                    extra: '₹24.95/call • 5m: ₹780',
+                    badge: 'Easy Start',
+                    highlight: false,
+                  },
+                  {
+                    title: 'Growth Pack',
+                    price: '₹1,999',
+                    sub: '85 calls (3-min)',
+                    extra: '₹23.52/call • 5m: ₹3,060',
+                    badge: 'Popular',
+                    highlight: true,
+                  },
+                  {
+                    title: 'Agency Pack',
+                    price: '₹4,999',
+                    sub: '230 calls (3-min)',
+                    extra: '₹21.73/call • 5m: ₹7,590',
+                    badge: 'Best ROI',
+                    highlight: false,
+                  },
+                ].map((tier) => (
+                  <div
+                    key={tier.title}
+                    className={`rounded-2xl p-3.5 border flex flex-col justify-between ${
+                      tier.highlight
+                        ? 'bg-[#D4F82C] text-[#111215] border-[#D4F82C]'
+                        : 'bg-white/[0.06] text-white border-white/15'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-1 mb-1.5">
+                        <span className="text-[10px] font-black uppercase tracking-wider opacity-85">
+                          {tier.badge}
+                        </span>
+                      </div>
+                      <div className="text-xs font-extrabold">{tier.title}</div>
+                      <div className="text-2xl font-black mt-1">{tier.price}</div>
+                      <div className={`text-[11px] font-semibold ${tier.highlight ? 'text-[#111215]/80' : 'text-neutral-300'}`}>
+                        {tier.sub}
+                      </div>
+                    </div>
+                    <div className={`text-[10px] mt-2 pt-2 border-t ${tier.highlight ? 'border-black/15 font-bold' : 'border-white/10 text-emerald-300'}`}>
+                      {tier.extra}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-[11px] text-[#A1A79B]">
+                <span>All call prices + 18% GST • Missed/busy dials (`no_answer`) deduct ₹0 credits</span>
+                <Link
+                  to="/book-demo?plan=AI%20Phone%20Call%20Screening"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D4F82C] text-[#111215] font-black text-xs hover:brightness-95 transition-all"
+                >
+                  <span>Activate Call Credits</span>
+                  <ArrowRight size={13} />
+                </Link>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

@@ -26,6 +26,8 @@ import {
   Building2,
   Mail,
   Phone,
+  PhoneCall,
+  Globe,
   Layers,
   Lock,
   ChevronRight,
@@ -290,6 +292,10 @@ const FAQ_ITEMS = [
     a: 'Our autonomous AI interviewer conducts live, interactive spoken video interviews with candidates 24/7. It asks dynamic technical cross-questions, records full-length HD video with live word-for-word transcripts, enforces anti-cheat verification, and automatically generates personalized evaluation reports with executive scorecards. Pricing is fully dynamic: starting at ₹149 per interview for low volume, scaling down to ₹129 per interview for volume screening (1,000+ candidates), with modular add-ons for MCQ aptitude and cloud coding rounds — saving you over 80% compared to manual recruiter phone interviews.',
   },
   {
+    q: 'How does AI Phone Call Screening work (Hindi, English, Marathi) and what does it cost?',
+    a: 'Our outbound AI phone interviewer calls candidates directly on their mobile number, asks upfront which language they prefer (English, Hindi, or Marathi), conducts a personalized 3- or 5-minute interview tailored strictly to their resume and JD, saves the full WAV audio recording + translated transcript, and generates a weighted 10-point scorecard with a 1-click shareable report. You only pay when the candidate answers (₹0 for missed/busy calls) — starting at ₹29 (+ GST) for single 3-minute calls (₹45 for 5-minute calls), and dropping to ₹24.95/call (₹499 pack), ₹23.52/call (₹1,999 pack), or ₹21.73/call (₹4,999 agency pack). Plus, JD Match thresholds (≥60%) and ₹0 WhatsApp CTC/Notice Pre-Screens filter mismatches before dialing.',
+  },
+  {
     q: 'How is candidate data secured and privacy preserved?',
     a: 'InterviewXpert provides built-in anti-poaching blind masking to hide candidate contact numbers and personal emails when sharing shortlists with external clients. All data is encrypted in transit and at rest with enterprise-grade security protocols.',
   },
@@ -353,9 +359,57 @@ export default function LandingPage() {
   // Process Workflows Tab State ('interview' | 'coding' | 'mock')
   const [activeProcessTab, setActiveProcessTab] = useState<'interview' | 'coding' | 'mock'>('interview');
 
-  // Dynamic AI Interview Pricing Calculator State (₹149 down to ₹129 / interview + Modular Rounds)
-  const [pricingTab, setPricingTab] = useState<'subscription' | 'ai-interviews'>('subscription');
+  // Dynamic AI Interview & Phone Call Pricing Calculator State
+  const [pricingTab, setPricingTab] = useState<'subscription' | 'ai-calls' | 'ai-interviews'>('subscription');
+  const [aiCallDurationMode, setAiCallDurationMode] = useState<'3m' | '5m'>('3m');
+  const [calcAiCalls, setCalcAiCalls] = useState<number>(85);
+  const [callPreviewLang, setCallPreviewLang] = useState<'English' | 'Hindi' | 'Marathi'>('English');
   const [calcAiInterviews, setCalcAiInterviews] = useState<number>(50);
+
+  const aiCallCalc = useMemo(() => {
+    const count = Math.max(1, calcAiCalls);
+    const is3m = aiCallDurationMode === '3m';
+    let rate = is3m ? 29 : 45;
+    let packLabel = 'Pay-As-You-Go';
+
+    if (count >= 230) {
+      rate = is3m ? 21.73 : 33;
+      packLabel = 'Agency Pack (230+)';
+    } else if (count >= 85) {
+      rate = is3m ? 23.52 : 36;
+      packLabel = 'Growth Pack (85+)';
+    } else if (count >= 20) {
+      rate = is3m ? 24.95 : 39;
+      packLabel = 'Starter Pack (20+)';
+    }
+
+    const totalExGst =
+      is3m && count === 20
+        ? 499
+        : is3m && count === 85
+          ? 1999
+          : is3m && count === 230
+            ? 4999
+            : Math.round(count * rate);
+    const gstAmount = Math.round(totalExGst * 0.18);
+    const totalInclGst = totalExGst + gstAmount;
+    const baseRate = is3m ? 29 : 45;
+    const manualPhoneCost = count * 65; // ~₹65 manual recruiter time per connected phone call
+    const savingsAmount = Math.max(0, manualPhoneCost - totalExGst);
+
+    return {
+      count,
+      is3m,
+      rate,
+      baseRate,
+      packLabel,
+      totalExGst,
+      gstAmount,
+      totalInclGst,
+      manualPhoneCost,
+      savingsAmount,
+    };
+  }, [calcAiCalls, aiCallDurationMode]);
 
   // Modular Evaluation Round Checkmarks
   const [includeVoiceRound, setIncludeVoiceRound] = useState<boolean>(true);
@@ -1665,6 +1719,98 @@ export default function LandingPage() {
               </div>
             </div>
 
+          </div>
+
+          {/* Highlight Spotlight: Outbound AI Phone Call Screening (English / Hindi / Marathi) */}
+          <div className="mt-8 rounded-3xl border-2 border-[#111215] bg-[#111215] text-white p-6 sm:p-8 shadow-xl relative overflow-hidden">
+            <div className="absolute -right-24 -top-24 size-72 rounded-full bg-[#D4F82C]/10 blur-3xl pointer-events-none" />
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center relative z-10">
+              <div className="lg:col-span-7 space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#D4F82C] text-[#111215] text-[10px] font-black uppercase tracking-wider">
+                    <PhoneCall size={12} />
+                    <span>AI Outbound Phone Screening</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-emerald-300 text-[10px] font-bold">
+                    <Globe size={11} />
+                    <span>English • हिन्दी • मराठी</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                    ₹0 on Missed Calls
+                  </span>
+                </div>
+                <h3 className="text-xl sm:text-3xl font-black tracking-tight text-white">
+                  Our AI Calls Candidates Directly &amp; Interviews Them in Their Comfortable Language.
+                </h3>
+                <p className="text-xs sm:text-sm text-[#A1A79B] leading-relaxed">
+                  Stop chasing applicants manually. InterviewXpert dials candidates on their mobile phone, asks whether they prefer <strong className="text-white">English, Hindi, or Marathi</strong> right at pickup, runs a <strong className="text-white">strict 3-min or 5-min resume-grounded interview</strong>, saves the full <strong className="text-white">WAV call recording + translated transcript</strong>, and scores every dimension on a <strong className="text-white">10-point scorecard</strong>.
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-xs text-neutral-200">
+                  {[
+                    'Asks language preference upfront (Eng / Hin / Mar)',
+                    'Full WAV recording + native & English transcripts',
+                    'Auto JD Match ≥60% & ₹0 WhatsApp CTC/Notice pre-screen',
+                    '1-click client share report + recruiter decision controls',
+                  ].map((item, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <CheckCircle2 size={14} className="text-[#D4F82C] shrink-0" />
+                      <span>{item}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 rounded-2xl bg-white/[0.06] border border-white/15 p-5 space-y-4">
+                <div className="flex items-baseline justify-between">
+                  <div>
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-[#D4F82C] font-bold block">
+                      Pay Only When Answered
+                    </span>
+                    <div className="flex items-baseline gap-1.5 mt-1">
+                      <span className="text-3xl font-black text-white">₹29</span>
+                      <span className="text-xs text-neutral-300">/ 3-min call</span>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[10px] font-mono text-emerald-300 font-bold block">Volume Packs</span>
+                    <span className="text-sm font-black text-[#D4F82C]">From ₹21.73/call</span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+                  <div className="p-2 rounded-xl bg-black/30 border border-white/10">
+                    <div className="font-black text-[#D4F82C]">₹499</div>
+                    <div className="text-[10px] text-neutral-300">20 Calls</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-black/30 border border-[#D4F82C]/40">
+                    <div className="font-black text-[#D4F82C]">₹1,999</div>
+                    <div className="text-[10px] text-neutral-300">85 Calls</div>
+                  </div>
+                  <div className="p-2 rounded-xl bg-black/30 border border-white/10">
+                    <div className="font-black text-[#D4F82C]">₹4,999</div>
+                    <div className="text-[10px] text-neutral-300">230 Calls</div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href="#ai-call-showcase"
+                    onClick={(e) => scrollToSection(e, 'ai-call-showcase')}
+                    className="flex-1 py-2.5 px-3 rounded-xl bg-[#D4F82C] text-[#111215] text-xs font-black text-center hover:brightness-95 transition-all"
+                  >
+                    See Call Flow &amp; Transcript
+                  </a>
+                  <a
+                    href="#pricing"
+                    onClick={(e) => {
+                      setPricingTab('ai-calls');
+                      scrollToSection(e, 'pricing');
+                    }}
+                    className="py-2.5 px-3.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-bold border border-white/15 transition-all"
+                  >
+                    Call Pricing
+                  </a>
+                </div>
+              </div>
+            </div>
           </div>
 
         </div>
@@ -3657,6 +3803,153 @@ export default function LandingPage() {
 
           </div>
 
+          {/* Dedicated Outbound AI Call Interview Showcase (English • Hindi • Marathi) */}
+          <div
+            id="ai-call-showcase"
+            className="mb-14 rounded-3xl border border-[#D4F82C]/30 bg-gradient-to-br from-[#13171F] via-[#0F1218] to-[#0B0D0F] p-5 sm:p-8 shadow-2xl scroll-mt-24"
+          >
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-6 mb-6 border-b border-white/10">
+              <div>
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#D4F82C]/15 border border-[#D4F82C]/35 text-[#D4F82C] text-[10px] font-mono font-bold uppercase tracking-wider mb-2">
+                  <PhoneCall size={12} />
+                  <span>OUTBOUND AI PHONE SCREENING • ENGLISH • हिन्दी • मराठी</span>
+                </div>
+                <h3 className="text-xl sm:text-3xl font-black text-white tracking-tight">
+                  Live Outbound Phone Calls That Speak Your Candidate&apos;s Language
+                </h3>
+                <p className="text-xs sm:text-sm text-[#A1A79B] mt-1 max-w-2xl">
+                  Zero portal login needed. Our AI dials candidates, confirms their language preference first, asks personalized resume + JD questions strictly inside your 3- or 5-min budget, and saves WAV recordings, multilingual transcripts, and executive scorecards automatically.
+                </p>
+              </div>
+
+              <div className="inline-flex p-1 rounded-xl bg-white/5 border border-white/10 self-start shrink-0">
+                {(['English', 'Hindi', 'Marathi'] as const).map((lang) => (
+                  <button
+                    key={lang}
+                    type="button"
+                    onClick={() => setCallPreviewLang(lang)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer ${
+                      callPreviewLang === lang
+                        ? 'bg-[#D4F82C] text-[#111215] shadow-xs'
+                        : 'text-neutral-300 hover:text-white'
+                    }`}
+                  >
+                    {lang === 'Hindi' ? 'हिन्दी (Hindi)' : lang === 'Marathi' ? 'मराठी (Marathi)' : 'English'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+              {/* Left: Live Phone Transcript & Audio Recording Mockup */}
+              <div className="lg:col-span-7 rounded-2xl bg-black/40 border border-white/10 p-5 flex flex-col justify-between space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="size-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                    <span className="font-bold text-white">+91 98••••4210 • 3-Min Strict Cap</span>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                    WAV Audio + Transcript Saved
+                  </span>
+                </div>
+
+                <div className="space-y-3 text-xs">
+                  <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
+                    <span className="text-[10px] font-mono uppercase text-[#D4F82C] font-bold block mb-1">
+                      AI Turn 1 • Greeting &amp; Language Check
+                    </span>
+                    <p className="text-neutral-100 leading-relaxed">
+                      &ldquo;Hello, this is the InterviewXpert AI screening assistant calling about your Full Stack Developer application. Is this a good time to talk, and which language are you comfortable with — English, Hindi, or Marathi?&rdquo;
+                    </p>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25">
+                    <span className="text-[10px] font-mono uppercase text-emerald-300 font-bold block mb-1">
+                      Candidate Choice ({callPreviewLang})
+                    </span>
+                    <p className="text-white font-semibold">
+                      {callPreviewLang === 'Hindi'
+                        ? '“हाँ, अभी ठीक है — हम हिन्दी में बात कर सकते हैं।”'
+                        : callPreviewLang === 'Marathi'
+                          ? '“हो, आत्ता बोलू शकतो — आपण मराठीत बोलूया.”'
+                          : '“Yes, now is good — let’s go ahead in English.”'}
+                    </p>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10">
+                    <span className="text-[10px] font-mono uppercase text-[#D4F82C] font-bold block mb-1">
+                      AI Turn 2 • Personalized Resume + JD Question ({callPreviewLang})
+                    </span>
+                    <p className="text-neutral-100 leading-relaxed">
+                      {callPreviewLang === 'Hindi'
+                        ? '“बढ़िया! आपके रेज़्यूमे में Chitrasol में Next.js और REST API काम का ज़िक्र है — प्रोडक्शन में आपने सबसे बड़ा परफॉर्मेंस या API चैलेंज कैसे सॉल्व किया?”'
+                        : callPreviewLang === 'Marathi'
+                          ? '“छान! तुमच्या रेझ्युमेमध्ये Chitrasol मधील Next.js आणि Node.js प्रोजेक्टचा उल्लेख आहे — प्रोडक्शनमधील सर्वात मोठा परफॉर्मन्स किंवा API प्रश्न तुम्ही कसा सोडवला?”'
+                          : '“Great! Your resume mentions Next.js and Node.js API work at Chitrasol — how did you solve your toughest production API or performance challenge there?”'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-[11px] text-neutral-300">
+                  <div className="flex items-center gap-2">
+                    <Volume2 size={14} className="text-[#D4F82C]" />
+                    <span>Inline WAV Audio Player • 1x / 1.5x / 2x Speed • Dual-Channel Recorded</span>
+                  </div>
+                  <span className="font-mono text-emerald-300">Auto-translated to English</span>
+                </div>
+              </div>
+
+              {/* Right: Complete Feature Stack & Grounded Scorecard */}
+              <div className="lg:col-span-5 rounded-2xl bg-white/[0.04] border border-white/10 p-5 flex flex-col justify-between space-y-4">
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-mono uppercase tracking-wider text-[#D4F82C] font-bold">
+                      10-Point Grounded Scorecard
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-[#D4F82C] text-[#111215] text-xs font-black">
+                      8.1 / 10 • Strong Match
+                    </span>
+                  </div>
+
+                  <div className="space-y-2 text-[11px]">
+                    {[
+                      { label: 'Resume & Experience Match (20%)', score: '8.5 / 10', w: '85%' },
+                      { label: 'Q&A Depth & Problem Solving (30%)', score: '8.2 / 10', w: '82%' },
+                      { label: 'JD Skills & Stack Alignment (25%)', score: '8.0 / 10', w: '80%' },
+                      { label: 'Communication & Clarity (15%)', score: '8.0 / 10', w: '80%' },
+                      { label: 'Notice, CTC & Location Fit (10%)', score: '7.5 / 10', w: '75%' },
+                    ].map((dim) => (
+                      <div key={dim.label} className="space-y-1">
+                        <div className="flex items-center justify-between text-neutral-200 font-semibold">
+                          <span>{dim.label}</span>
+                          <span className="font-mono text-[#D4F82C]">{dim.score}</span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                          <div className="h-full bg-[#D4F82C] rounded-full" style={{ width: dim.w }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-3 border-t border-white/10 text-xs text-neutral-200">
+                  {[
+                    'Auto-Screen Cost Guard: Blocks <60% JD matches before calling',
+                    '₹0 WhatsApp Pre-Screen collects Notice, Expected CTC & City first',
+                    'Strict 3-Min (3–4 Qs) or 5-Min (5–6 Qs) timer protects your wallet',
+                    'Zero charge if candidate does not pick up (no_answer = ₹0)',
+                    '1-Click Public Read-Only Report Link for clients (no cost/notes leaked)',
+                  ].map((item, idx) => (
+                    <div key={idx} className="flex items-start gap-2">
+                      <CheckCircle2 size={14} className="text-[#D4F82C] shrink-0 mt-0.5" />
+                      <span>{item}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Detailed AI Interview Technical Capabilities & Architecture Table */}
           <div id="interview-matrix" className="mb-14 rounded-3xl border border-white/10 bg-white/[0.02] p-5 sm:p-8 backdrop-blur-xl">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-white/10 mb-6">
@@ -4284,10 +4577,10 @@ export default function LandingPage() {
                     </td>
                     <td className="py-4 px-4 sm:px-5 bg-[#D4F82C]/10 border-x border-[#D4F82C]/30 font-black text-[#111215]">
                       <div className="text-xs font-black text-[#111215]">
-                        From ₹129 / Candidate
+                        Calls from ₹21.73 • Video from ₹129
                       </div>
                       <div className="text-[10px] text-[#575A51] font-medium mt-0.5 leading-snug">
-                        Dynamic volume: ₹149 down to ₹129 INR. Modular add-ons: MCQ (+₹29/₹19), Coding (+₹49/₹39). Pay strictly per completed assessment.
+                        AI Phone Screening: ₹29/3m call (packs from ₹21.73/call, ₹0 if unanswered). AI Video: ₹149→₹129. Modular MCQ (+₹29) &amp; Coding (+₹49).
                       </div>
                     </td>
                     <td className="py-4 px-4 text-rose-700 font-bold">
@@ -4403,32 +4696,46 @@ export default function LandingPage() {
             </p>
 
             {/* Pricing Model Tab Switcher */}
-            <div className="flex flex-wrap items-center justify-center p-1.5 rounded-2xl bg-white border border-[#E4E7DC] shadow-sm mt-5 max-w-lg mx-auto">
+            <div className="flex flex-wrap items-center justify-center p-1.5 rounded-2xl bg-white border border-[#E4E7DC] shadow-sm mt-5 max-w-2xl mx-auto gap-1">
               <button
                 type="button"
                 onClick={() => setPricingTab('subscription')}
-                className={`flex-1 px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                className={`flex-1 min-w-[170px] px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                   pricingTab === 'subscription'
                     ? 'bg-[#111215] text-[#D4F82C] shadow-sm'
                     : 'text-[#73766C] hover:text-[#111215]'
                 }`}
               >
                 <Users size={14} className={pricingTab === 'subscription' ? 'text-[#D4F82C]' : 'text-neutral-400'} />
-                <span>ATS Subscription Plans</span>
+                <span>ATS Plans</span>
                 <span className="px-1.5 py-0.2 rounded bg-[#D4F82C] text-[#111215] text-[9px] font-black uppercase">From ₹599</span>
               </button>
 
               <button
                 type="button"
+                onClick={() => setPricingTab('ai-calls')}
+                className={`flex-1 min-w-[185px] px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                  pricingTab === 'ai-calls'
+                    ? 'bg-[#111215] text-[#D4F82C] shadow-sm'
+                    : 'text-[#73766C] hover:text-[#111215]'
+                }`}
+              >
+                <PhoneCall size={14} className={pricingTab === 'ai-calls' ? 'text-[#D4F82C]' : 'text-emerald-600'} />
+                <span>AI Call Screening</span>
+                <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-900 text-[9px] font-black uppercase">From ₹21.73</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setPricingTab('ai-interviews')}
-                className={`flex-1 px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                className={`flex-1 min-w-[170px] px-3.5 py-2 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                   pricingTab === 'ai-interviews'
                     ? 'bg-[#111215] text-[#D4F82C] shadow-sm'
                     : 'text-[#73766C] hover:text-[#111215]'
                 }`}
               >
                 <Video size={14} className={pricingTab === 'ai-interviews' ? 'text-[#D4F82C]' : 'text-neutral-400'} />
-                <span>AI Interview Credits</span>
+                <span>AI Video &amp; Code</span>
                 <span className="px-1.5 py-0.2 rounded bg-neutral-100 text-[#111215] text-[9px] font-black uppercase">From ₹129</span>
               </button>
             </div>
@@ -4761,7 +5068,232 @@ export default function LandingPage() {
             </div>
           )}
 
-          {/* TAB 2: AI VIDEO INTERVIEWS (DYNAMIC ₹149 TO ₹129 / INTERVIEW + MODULAR ROUNDS) */}
+          {/* TAB 2: AI OUTBOUND PHONE CALL SCREENING (ENGLISH / HINDI / MARATHI) */}
+          {pricingTab === 'ai-calls' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
+              {/* Left: Duration + Prepaid Pack Selector */}
+              <div className="lg:col-span-7 bg-white rounded-3xl border border-[#E4E7DC] p-6 sm:p-7 space-y-6 shadow-sm">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-4 border-b border-[#E4E7DC]">
+                  <div>
+                    <h3 className="text-lg font-black text-[#111215] tracking-tight">
+                      AI Phone Call Screening (English • हिन्दी • मराठी)
+                    </h3>
+                    <p className="text-xs text-[#73766C] mt-0.5">
+                      Pay strictly per answered screening call — missed, busy, or unanswered calls cost ₹0.
+                    </p>
+                  </div>
+                  <div className="px-3.5 py-1.5 rounded-xl bg-[#111215] text-[#D4F82C] text-xs font-black shadow-xs flex items-baseline gap-1 self-start sm:self-auto shrink-0">
+                    <span>₹{aiCallCalc.rate}</span>
+                    <span className="text-[10px] font-medium text-neutral-300">/ call (+ GST)</span>
+                  </div>
+                </div>
+
+                {/* Step 1: Call Duration Mode */}
+                <div className="space-y-2.5">
+                  <span className="text-[11px] font-bold text-[#73766C] uppercase tracking-wider block">
+                    1. Choose Call Interview Length
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setAiCallDurationMode('3m')}
+                      className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                        aiCallDurationMode === '3m'
+                          ? 'border-[#111215] bg-[#FAFBF7] ring-1 ring-black/10 shadow-xs'
+                          : 'border-[#E4E7DC] bg-white hover:border-black/30'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xs font-black text-[#111215]">3-Min Fast Screen</span>
+                        <span className="px-2 py-0.5 rounded-full bg-[#D4F82C] text-[#111215] text-[10px] font-black">
+                          Best Value • ₹29 single
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#575A51]">
+                        3–4 focused questions in Eng/Hin/Mar + full WAV recording + scorecard. Packs drop to ₹21.73/call.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setAiCallDurationMode('5m')}
+                      className={`p-3.5 rounded-2xl border text-left transition-all cursor-pointer ${
+                        aiCallDurationMode === '5m'
+                          ? 'border-[#111215] bg-[#FAFBF7] ring-1 ring-black/10 shadow-xs'
+                          : 'border-[#E4E7DC] bg-white hover:border-black/30'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-xs font-black text-[#111215]">5-Min Deep Screen</span>
+                        <span className="px-2 py-0.5 rounded-full bg-neutral-100 text-[#111215] text-[10px] font-black">
+                          ₹45 single • ₹33+ pack
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#575A51]">
+                        5–6 technical &amp; background questions + salary, notice &amp; location confirmation + full scorecard.
+                      </p>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Step 2: Volume Slider & Credit Packs */}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-[#73766C] uppercase tracking-wider">
+                      2. Select Monthly Call Credits
+                    </span>
+                    <span className="text-xs font-black text-[#111215] font-mono">
+                      {aiCallCalc.count} Connected Calls
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Number of AI phone screening calls"
+                    min={10}
+                    max={500}
+                    step={5}
+                    value={Math.min(500, calcAiCalls)}
+                    onChange={(e) => setCalcAiCalls(parseInt(e.target.value, 10))}
+                    className="w-full h-2 rounded-full accent-[#111215] cursor-pointer"
+                  />
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                    {(aiCallDurationMode === '3m'
+                      ? [
+                          { count: 10, label: 'Single / 10 Calls', price: '₹290', rate: '₹29 / call', badge: 'Base' },
+                          { count: 20, label: 'Starter Pack', price: '₹499', rate: '₹24.95 / call', badge: 'Easy Try' },
+                          { count: 85, label: 'Growth Pack', price: '₹1,999', rate: '₹23.52 / call', badge: 'Popular' },
+                          { count: 230, label: 'Agency Pack', price: '₹4,999', rate: '₹21.73 / call', badge: 'Save 25%' },
+                        ]
+                      : [
+                          { count: 10, label: 'Single / 10 Calls', price: '₹450', rate: '₹45 / call', badge: 'Base' },
+                          { count: 20, label: 'Starter Pack', price: '₹780', rate: '₹39 / call', badge: 'Save 13%' },
+                          { count: 85, label: 'Growth Pack', price: '₹3,060', rate: '₹36 / call', badge: 'Popular' },
+                          { count: 230, label: 'Agency Pack', price: '₹7,590', rate: '₹33 / call', badge: 'Save 27%' },
+                        ]
+                    ).map((pack) => {
+                      const active = calcAiCalls === pack.count;
+                      return (
+                        <button
+                          key={pack.count}
+                          type="button"
+                          onClick={() => setCalcAiCalls(pack.count)}
+                          className={`p-3 rounded-2xl border text-left transition-all cursor-pointer flex flex-col justify-between ${
+                            active
+                              ? 'border-[#111215] bg-[#111215] text-white shadow-md'
+                              : 'border-[#E4E7DC] bg-[#F8F9F5] text-[#111215] hover:bg-white'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1 mb-1">
+                            <span className="text-[11px] font-bold truncate">{pack.label}</span>
+                            <span
+                              className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
+                                active ? 'bg-[#D4F82C] text-[#111215]' : 'bg-[#E4E7DC] text-[#575A51]'
+                              }`}
+                            >
+                              {pack.badge}
+                            </span>
+                          </div>
+                          <div className={`text-sm font-black ${active ? 'text-[#D4F82C]' : 'text-[#111215]'}`}>
+                            {pack.price}
+                          </div>
+                          <div className={`text-[10px] mt-0.5 ${active ? 'text-neutral-300' : 'text-[#73766C]'}`}>
+                            {pack.count} calls • {pack.rate}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Comparison Summary Box */}
+                <div className="p-4 sm:p-5 rounded-2xl bg-[#F8F9F5] border border-[#E4E7DC] space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#73766C]">Manual Recruiter First-Round Calling (~₹65/call):</span>
+                    <span className="line-through text-rose-600 font-bold">
+                      ₹{aiCallCalc.manualPhoneCost.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[#73766C]">InterviewXpert AI Phone Screening ({aiCallCalc.packLabel}):</span>
+                    <span className="font-black text-[#111215] text-sm">
+                      ₹{aiCallCalc.totalExGst.toLocaleString('en-IN')} + 18% GST
+                    </span>
+                  </div>
+                  <div className="pt-2 border-t border-[#E4E7DC] flex items-center justify-between text-emerald-800 font-black">
+                    <span>Estimated Recruiter Time &amp; Spend Saved:</span>
+                    <span>Save ₹{aiCallCalc.savingsAmount.toLocaleString('en-IN')}+ &amp; hours of cold dialing</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right: Summary & Feature Checklist Card */}
+              <div className="lg:col-span-5 rounded-3xl border border-white/10 bg-gradient-to-b from-[#181B22] to-[#0E1015] text-white p-6 sm:p-7 space-y-5 shadow-2xl relative overflow-hidden">
+                <div className="absolute top-0 right-0 w-48 h-48 bg-[#D4F82C]/10 rounded-full blur-2xl pointer-events-none -mr-16 -mt-16" />
+
+                <div className="flex items-center justify-between pb-3.5 border-b border-white/10 relative z-10">
+                  <div>
+                    <span className="text-[10px] uppercase tracking-wider text-[#D4F82C] font-black">
+                      {aiCallCalc.packLabel} • {aiCallCalc.is3m ? '3-Min Cap' : '5-Min Cap'}
+                    </span>
+                    <h3 className="text-xl font-black text-white tracking-tight">AI Phone Call Pack</h3>
+                  </div>
+                  <div className="px-3 py-1.5 rounded-xl bg-[#D4F82C] text-[#111215] text-xs font-black">
+                    ₹{aiCallCalc.rate} / call
+                  </div>
+                </div>
+
+                <div className="space-y-1 relative z-10">
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-3xl sm:text-4xl font-black text-white tracking-tight">
+                      ₹{aiCallCalc.totalExGst.toLocaleString('en-IN')}
+                    </span>
+                    <span className="text-xs text-neutral-400">
+                      + 18% GST (₹{aiCallCalc.totalInclGst.toLocaleString('en-IN')} total • GST ITC invoice)
+                    </span>
+                  </div>
+                  <p className="text-xs text-emerald-300 font-semibold pt-1">
+                    Unanswered / busy dials cost ₹0 • Credits valid for 12 months
+                  </p>
+                </div>
+
+                <div className="space-y-2.5 text-xs text-neutral-200 pt-3.5 border-t border-white/10 relative z-10">
+                  {[
+                    'Outbound AI calls candidate mobile numbers directly (zero app needed)',
+                    'Asks comfortable language at pickup: English, हिन्दी, or मराठी',
+                    'Personalized questions generated strictly from resume & JD',
+                    'Full dual-channel WAV voice recording + playback speeds saved',
+                    'Multilingual transcript + automatic English translation stored',
+                    'Weighted 10-point grounded scorecard & 1-click client share link',
+                    'Auto-Screen ≥60% JD Match & ₹0 WhatsApp CTC/Notice pre-screen included',
+                  ].map((feat, i) => (
+                    <div key={i} className="flex items-start gap-2.5">
+                      <CheckCircle2 size={15} className="text-[#D4F82C] shrink-0 mt-0.5" />
+                      <span>{feat}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="pt-3.5 border-t border-white/10 space-y-2.5 relative z-10">
+                  <Link
+                    to="/book-demo?plan=AI%20Phone%20Call%20Screening"
+                    className="w-full py-3.5 rounded-full bg-[#D4F82C] hover:bg-[#bde023] text-[#111215] text-xs font-black transition-all shadow-md flex items-center justify-center gap-2"
+                  >
+                    <span>Get Started • Test Free AI Screening Call</span>
+                    <ArrowRight size={14} />
+                  </Link>
+                  <Link
+                    to="/pricing"
+                    className="w-full py-2.5 rounded-full bg-white/10 hover:bg-white/15 text-white text-xs font-bold transition-all text-center block"
+                  >
+                    Compare All ATS + Calling Packs
+                  </Link>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: AI VIDEO INTERVIEWS (DYNAMIC ₹149 TO ₹129 / INTERVIEW + MODULAR ROUNDS) */}
           {pricingTab === 'ai-interviews' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
               
@@ -5840,6 +6372,7 @@ export default function LandingPage() {
                         className="w-full h-10 px-3 rounded-xl border border-[#E4E7DC] bg-[#F8F9F5] text-xs text-[#111215] focus:outline-none focus:border-[#111215] focus:bg-white"
                       >
                         <option value="Full ATS Recruitment Suite">Full ATS Suite (from ₹599/mo)</option>
+                        <option value="AI Phone Call Screening (Hin / Eng / Mar)">AI Phone Call Screening (Eng / Hin / Mar — from ₹21.73/call)</option>
                         <option value="AI Resume Parsing & Match Scoring">AI Resume Parsing & 0-100 Matching</option>
                         <option value="WhatsApp Business Automation">WhatsApp Automation & 1-Tap Alerts</option>
                         <option value="AI Video Pre-Screening Interviews">AI Video Interviews & Tests</option>
