@@ -743,6 +743,10 @@ export function buildSarvamAgentVariables({
   const preScreenNote = ctx.prescreen_passed
     ? `Already collected via WhatsApp Pre-Screen (DO NOT re-ask): Notice=${ctx.known_notice_period || 'N/A'}, City=${ctx.current_location || 'N/A'}, ExpectedCTC=${ctx.known_expected_ctc || 'N/A'} LPA.`
     : '';
+  const openingGreeting =
+    preferredLanguage && preferredLanguage !== 'Auto'
+      ? `Hello, this is the InterviewXpert AI screening assistant calling about your ${ctx.job_title || 'job'} application. Is this a good time to talk? Would you like to continue in ${preferredLanguage}, or do you prefer English, Hindi, or Marathi?`
+      : `Hello, this is the InterviewXpert AI screening assistant calling about your ${ctx.job_title || 'job'} application. Is this a good time to talk, and which language are you comfortable with — English, Hindi, or Marathi?`;
 
   return {
     screening_id: String(screeningId),
@@ -771,8 +775,9 @@ export function buildSarvamAgentVariables({
     allowed_languages: 'English, Hindi, Marathi',
     ask_language_first: 'true',
     preferred_voice_gender: 'female',
+    opening_greeting: openingGreeting,
     language_check_prompt:
-      `Keep total call strictly within ${targetMinutes} minutes (${safeMaxDuration}s max) and trigger end_call before ${safeMaxDuration}s. Before questions, ask briefly in a natural female voice: "Which language are you comfortable with — English, Hindi, or Marathi?" and continue in that language.`,
+      `In your very first opening line (${openingGreeting}), confirm it is a good time AND ask which language they prefer (English, Hindi, or Marathi). Switch immediately to that language in a natural female voice, complete within ${targetMinutes} minutes (${safeMaxDuration}s max), and call end_call before ${safeMaxDuration}s.`,
     max_duration_seconds: String(safeMaxDuration),
     target_duration_minutes: String(targetMinutes),
     soft_wrap_up_seconds: String(softWrapUpSeconds),

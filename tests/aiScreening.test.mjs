@@ -872,6 +872,7 @@ test('Scenario 19: Question count scales down strictly for 3-min/5-min caps and 
     assert.equal(vars3m.max_duration_seconds, '180');
     assert.equal(vars3m.target_duration_minutes, '3');
     assert.equal(vars3m.soft_wrap_up_seconds, '145');
+    assert.ok(vars3m.opening_greeting.includes('Is this a good time to talk, and which language are you comfortable with — English, Hindi, or Marathi?'));
     assert.ok(vars3m.strict_time_limit_prompt.includes('end_call'));
     assert.ok(vars3m.screening_questions.includes('STRICT 3-MINUTE BUDGET (180s MAX)'));
   } finally {
