@@ -7,6 +7,13 @@ function numEnv(name, fallback) {
   return Number.isFinite(val) && val > 0 ? val : fallback;
 }
 
+function numEnvNonNeg(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const val = Number(raw);
+  return Number.isFinite(val) && val >= 0 ? val : fallback;
+}
+
 export function getScreeningPolicyConfig() {
   const maxDurationSeconds = Math.min(900, Math.max(120, numEnv('SARVAM_MAX_CALL_DURATION_SEC', 420)));
   const defaultMaxDurationSeconds = Math.min(
@@ -26,8 +33,12 @@ export function getScreeningPolicyConfig() {
   const duplicateWindowMinutes = Math.floor(numEnv('SARVAM_DUPLICATE_WINDOW_MINUTES', 15));
   const retentionDays = Math.floor(numEnv('SARVAM_RETENTION_DAYS', 90));
   const maxRecordingRetries = Math.floor(numEnv('SARVAM_MAX_RECORDING_RETRIES', 5));
-  const sarvamCostPerMinInr = numEnv('SARVAM_COST_PER_MIN_INR', 4.5);
-  const telephonyCostPerMinInr = numEnv('SARVAM_TELEPHONY_COST_PER_MIN_INR', 1.2);
+  const sarvamCostPerMinInr = numEnvNonNeg('SARVAM_COST_PER_MIN_INR', 3.5);
+  const telephonyCostPerMinInr = numEnvNonNeg('SARVAM_TELEPHONY_COST_PER_MIN_INR', 0.4);
+  const platformMarginPerMinInr = numEnvNonNeg('SARVAM_PLATFORM_MARGIN_PER_MIN_INR', 2.0);
+  const billedRatePerMinInr = Number(
+    (sarvamCostPerMinInr + telephonyCostPerMinInr + platformMarginPerMinInr).toFixed(2)
+  );
 
   return {
     maxDurationSeconds,
@@ -40,6 +51,8 @@ export function getScreeningPolicyConfig() {
     maxRecordingRetries,
     sarvamCostPerMinInr,
     telephonyCostPerMinInr,
+    platformMarginPerMinInr,
+    billedRatePerMinInr,
   };
 }
 
@@ -225,17 +238,23 @@ export function computeEstimatedCostInr(durationSeconds = 0) {
       billableMinutes: 0,
       sarvamCostInr: 0,
       telephonyCostInr: 0,
+      baseCostInr: 0,
+      marginInr: 0,
       totalCostInr: 0,
     };
   }
   const billableMinutes = Math.ceil(secs / 60);
   const sarvamCostInr = Number((billableMinutes * cfg.sarvamCostPerMinInr).toFixed(2));
   const telephonyCostInr = Number((billableMinutes * cfg.telephonyCostPerMinInr).toFixed(2));
+  const baseCostInr = Number((sarvamCostInr + telephonyCostInr).toFixed(2));
+  const marginInr = Number((billableMinutes * cfg.platformMarginPerMinInr).toFixed(2));
   return {
     billableMinutes,
     sarvamCostInr,
     telephonyCostInr,
-    totalCostInr: Number((sarvamCostInr + telephonyCostInr).toFixed(2)),
+    baseCostInr,
+    marginInr,
+    totalCostInr: Number((baseCostInr + marginInr).toFixed(2)),
   };
 }
 

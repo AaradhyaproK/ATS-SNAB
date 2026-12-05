@@ -175,13 +175,13 @@ export function formatScheduledCallDateTime(isoOrMs?: string | number | null): s
   }
 }
 
-function toLocalDateTimeInputValue(ms: number): string {
+export function toLocalDateTimeInputValue(ms: number): string {
   const dt = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
-function buildQuickPresets(nowMs: number) {
+export function buildQuickSchedulePresets(nowMs: number) {
   const in30m = Math.ceil((nowMs + 30 * 60 * 1000) / (5 * 60 * 1000)) * (5 * 60 * 1000);
   const in2h = Math.ceil((nowMs + 2 * 60 * 60 * 1000) / (5 * 60 * 1000)) * (5 * 60 * 1000);
 
@@ -201,6 +201,184 @@ function buildQuickPresets(nowMs: number) {
   ];
 }
 
+export interface CallTimingSelectorProps {
+  mode: 'call_now' | 'schedule';
+  onModeChange: (next: 'call_now' | 'schedule') => void;
+  scheduledLocal: string;
+  onScheduledLocalChange: (next: string) => void;
+  notifyWhatsApp: boolean;
+  onNotifyWhatsAppChange: (next: boolean) => void;
+  legend?: string;
+  callNowTitle?: string;
+  callNowSubtitle?: string;
+  scheduleTitle?: string;
+  scheduleSubtitle?: string;
+  whatsappLabel?: string;
+  order?: 'call_now_first' | 'schedule_first';
+  autoFocusFirst?: boolean;
+}
+
+export const CallTimingSelector: React.FC<CallTimingSelectorProps> = ({
+  mode,
+  onModeChange,
+  scheduledLocal,
+  onScheduledLocalChange,
+  notifyWhatsApp,
+  onNotifyWhatsAppChange,
+  legend = 'When to Place Call',
+  callNowTitle = 'Call Right Now',
+  callNowSubtitle = 'Dial candidate immediately via AI',
+  scheduleTitle = 'Schedule for Later',
+  scheduleSubtitle = 'Pick a date & time slot + optional WhatsApp',
+  whatsappLabel = 'Send scheduled call reminder to candidate via WhatsApp (auto-falls back to 1-click WhatsApp link if gateway is offline)',
+  order = 'call_now_first',
+  autoFocusFirst = false,
+}) => {
+  const modeCallNowId = useId();
+  const modeScheduleId = useId();
+  const dateTimeId = useId();
+  const whatsappNotifyId = useId();
+  const radioName = useId();
+
+  const presets = useMemo(() => buildQuickSchedulePresets(Date.now()), []);
+
+  const callNowCard = (
+    <div
+      key="call_now"
+      className={`rounded-xl border p-3 transition-colors ${
+        mode === 'call_now'
+          ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-500/10'
+          : 'border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03]'
+      }`}
+    >
+      <div className="flex items-start gap-2">
+        <input
+          id={modeCallNowId}
+          type="radio"
+          name={radioName}
+          checked={mode === 'call_now'}
+          onChange={() => onModeChange('call_now')}
+          autoFocus={autoFocusFirst && order === 'call_now_first'}
+          className="mt-0.5 accent-emerald-600 cursor-pointer"
+        />
+        <label htmlFor={modeCallNowId} className="cursor-pointer flex-1">
+          <span className="block text-xs font-extrabold">{callNowTitle}</span>
+          <span className="block text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
+            {callNowSubtitle}
+          </span>
+        </label>
+      </div>
+    </div>
+  );
+
+  const scheduleCard = (
+    <div
+      key="schedule"
+      className={`rounded-xl border p-3 transition-colors ${
+        mode === 'schedule'
+          ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-500/10'
+          : 'border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03]'
+      }`}
+    >
+      <div className="flex items-start gap-2">
+        <input
+          id={modeScheduleId}
+          type="radio"
+          name={radioName}
+          checked={mode === 'schedule'}
+          onChange={() => onModeChange('schedule')}
+          autoFocus={autoFocusFirst && order === 'schedule_first'}
+          className="mt-0.5 accent-emerald-600 cursor-pointer"
+        />
+        <label htmlFor={modeScheduleId} className="cursor-pointer flex-1">
+          <span className="block text-xs font-extrabold">{scheduleTitle}</span>
+          <span className="block text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
+            {scheduleSubtitle}
+          </span>
+        </label>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="space-y-3">
+      <fieldset className="space-y-2">
+        <legend className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-300 mb-1">
+          {legend}
+        </legend>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {order === 'schedule_first' ? [scheduleCard, callNowCard] : [callNowCard, scheduleCard]}
+        </div>
+      </fieldset>
+
+      {mode === 'schedule' && (
+        <div className="space-y-3 rounded-xl border border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03] p-3.5">
+          <div>
+            <span className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-300 mb-1.5">
+              Quick Slots
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {presets.map((p) => {
+                const val = toLocalDateTimeInputValue(p.ms);
+                const active = scheduledLocal === val;
+                return (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => onScheduledLocalChange(val)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-[#111215] text-[#D4F82C] border-[#111215] dark:bg-[#D4F82C] dark:text-[#111215]'
+                        : 'bg-white dark:bg-white/5 border-[#E4E7DC] dark:border-white/15 text-[#111215] dark:text-gray-200 hover:bg-emerald-50 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor={dateTimeId}
+              className="block text-[11px] font-bold text-[#111215] dark:text-gray-200 mb-1"
+            >
+              Scheduled Date &amp; Time <span aria-hidden="true">*</span>
+            </label>
+            <input
+              id={dateTimeId}
+              name="scheduledAt"
+              type="datetime-local"
+              required
+              min={toLocalDateTimeInputValue(Date.now())}
+              value={scheduledLocal}
+              onChange={(e) => onScheduledLocalChange(e.target.value)}
+              className="w-full h-10 px-3 rounded-xl border border-[#E4E7DC] dark:border-white/15 bg-white dark:bg-[#111] text-sm font-semibold text-[#111215] dark:text-white outline-none focus:border-emerald-600"
+            />
+          </div>
+
+          <div className="flex items-start gap-2 pt-0.5">
+            <input
+              id={whatsappNotifyId}
+              type="checkbox"
+              checked={notifyWhatsApp}
+              onChange={(e) => onNotifyWhatsAppChange(e.target.checked)}
+              className="mt-0.5 accent-emerald-600 cursor-pointer"
+            />
+            <label
+              htmlFor={whatsappNotifyId}
+              className="text-xs font-semibold text-[#383A33] dark:text-gray-200 cursor-pointer"
+            >
+              {whatsappLabel}
+            </label>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 interface RescheduleScreeningDialogProps {
   screening: AiScreeningRecord | null;
   onClose: () => void;
@@ -213,13 +391,9 @@ export const RescheduleScreeningDialog: React.FC<RescheduleScreeningDialogProps>
   onSuccess,
 }) => {
   const titleId = useId();
-  const modeScheduleId = useId();
-  const modeCallNowId = useId();
-  const dateTimeId = useId();
   const languageId = useId();
   const durationId = useId();
   const noteId = useId();
-  const whatsappNotifyId = useId();
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef<boolean>(false);
@@ -234,8 +408,6 @@ export const RescheduleScreeningDialog: React.FC<RescheduleScreeningDialogProps>
   const [cancelling, setCancelling] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
   const [scheduledResult, setScheduledResult] = useState<RescheduleScreeningResponse | null>(null);
-
-  const presets = useMemo(() => buildQuickPresets(Date.now()), [screening?.id]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -457,128 +629,19 @@ export const RescheduleScreeningDialog: React.FC<RescheduleScreeningDialogProps>
           ) : (
             <form onSubmit={handleSubmit} className="flex flex-col overflow-hidden">
               <div className="p-5 overflow-y-auto space-y-4">
-                <fieldset className="space-y-2">
-                  <legend className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-300 mb-1">
-                    Retry Timing
-                  </legend>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div
-                      className={`rounded-xl border p-3 transition-colors ${
-                        mode === 'schedule'
-                          ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-500/10'
-                          : 'border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03]'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2">
-                        <input
-                          id={modeScheduleId}
-                          type="radio"
-                          name="rescheduleMode"
-                          checked={mode === 'schedule'}
-                          onChange={() => setMode('schedule')}
-                          autoFocus
-                          className="mt-0.5 accent-emerald-600 cursor-pointer"
-                        />
-                        <label htmlFor={modeScheduleId} className="cursor-pointer flex-1">
-                          <span className="block text-xs font-extrabold">Schedule for Later</span>
-                          <span className="block text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
-                            Pick a better time slot &amp; notify candidate
-                          </span>
-                        </label>
-                      </div>
-                    </div>
-
-                    <div
-                      className={`rounded-xl border p-3 transition-colors ${
-                        mode === 'call_now'
-                          ? 'border-emerald-600 bg-emerald-50/70 dark:bg-emerald-500/10'
-                          : 'border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03]'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2">
-                        <input
-                          id={modeCallNowId}
-                          type="radio"
-                          name="rescheduleMode"
-                          checked={mode === 'call_now'}
-                          onChange={() => setMode('call_now')}
-                          className="mt-0.5 accent-emerald-600 cursor-pointer"
-                        />
-                        <label htmlFor={modeCallNowId} className="cursor-pointer flex-1">
-                          <span className="block text-xs font-extrabold">Call Right Now</span>
-                          <span className="block text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
-                            Redial immediately (bypasses 15m cooldown)
-                          </span>
-                        </label>
-                      </div>
-                    </div>
-                  </div>
-                </fieldset>
-
-                {mode === 'schedule' && (
-                  <div className="space-y-3 rounded-xl border border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03] p-3.5">
-                    <div>
-                      <span className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-300 mb-1.5">
-                        Quick Slots
-                      </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {presets.map((p) => {
-                          const val = toLocalDateTimeInputValue(p.ms);
-                          const active = scheduledLocal === val;
-                          return (
-                            <button
-                              key={p.label}
-                              type="button"
-                              onClick={() => setScheduledLocal(val)}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
-                                active
-                                  ? 'bg-[#111215] text-[#D4F82C] border-[#111215] dark:bg-[#D4F82C] dark:text-[#111215]'
-                                  : 'bg-white dark:bg-white/5 border-[#E4E7DC] dark:border-white/15 text-[#111215] dark:text-gray-200 hover:bg-emerald-50 dark:hover:bg-white/10'
-                              }`}
-                            >
-                              {p.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor={dateTimeId}
-                        className="block text-[11px] font-bold text-[#111215] dark:text-gray-200 mb-1"
-                      >
-                        Callback Date &amp; Time <span aria-hidden="true">*</span>
-                      </label>
-                      <input
-                        id={dateTimeId}
-                        name="scheduledAt"
-                        type="datetime-local"
-                        required
-                        min={toLocalDateTimeInputValue(Date.now())}
-                        value={scheduledLocal}
-                        onChange={(e) => setScheduledLocal(e.target.value)}
-                        className="w-full h-10 px-3 rounded-xl border border-[#E4E7DC] dark:border-white/15 bg-white dark:bg-[#111] text-sm font-semibold text-[#111215] dark:text-white outline-none focus:border-emerald-600"
-                      />
-                    </div>
-
-                    <div className="flex items-start gap-2 pt-0.5">
-                      <input
-                        id={whatsappNotifyId}
-                        type="checkbox"
-                        checked={notifyWhatsApp}
-                        onChange={(e) => setNotifyWhatsApp(e.target.checked)}
-                        className="mt-0.5 accent-emerald-600 cursor-pointer"
-                      />
-                      <label
-                        htmlFor={whatsappNotifyId}
-                        className="text-xs font-semibold text-[#383A33] dark:text-gray-200 cursor-pointer"
-                      >
-                        Send rescheduled call reminder to candidate via WhatsApp (auto-falls back to 1-click WhatsApp link if gateway is offline)
-                      </label>
-                    </div>
-                  </div>
-                )}
+                <CallTimingSelector
+                  mode={mode}
+                  onModeChange={setMode}
+                  scheduledLocal={scheduledLocal}
+                  onScheduledLocalChange={setScheduledLocal}
+                  notifyWhatsApp={notifyWhatsApp}
+                  onNotifyWhatsAppChange={setNotifyWhatsApp}
+                  legend="Retry Timing"
+                  callNowSubtitle="Redial immediately (bypasses 15m cooldown)"
+                  scheduleSubtitle="Pick a better time slot & notify candidate"
+                  order="schedule_first"
+                  autoFocusFirst
+                />
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>

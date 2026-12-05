@@ -112,6 +112,8 @@ export interface AiScreeningUsageResponse {
     maxRecordingRetries: number;
     sarvamCostPerMinInr: number;
     telephonyCostPerMinInr: number;
+    platformMarginPerMinInr?: number;
+    billedRatePerMinInr?: number;
   };
   daily: {
     calls_initiated: number;
@@ -149,6 +151,17 @@ export async function previewAiVoiceScreening(params: {
   });
 }
 
+export interface StartScreeningCallResult {
+  success: boolean;
+  mode?: 'call_now' | 'schedule';
+  screening: AiScreeningRecord;
+  whatsappMessage?: string;
+  candidatePhone?: string;
+  deliveryMode?: 'whatsapp_api' | 'link_ready' | 'none';
+  whatsappError?: string | null;
+  whatsappWebUrl?: string | null;
+}
+
 export async function startAiVoiceScreeningCall(params: {
   candidateId: string;
   jobId: string;
@@ -158,14 +171,54 @@ export async function startAiVoiceScreeningCall(params: {
   questions: AiScreeningQuestionItem[];
   bypassMatchGate?: boolean;
   bypassPreScreenGate?: boolean;
-}): Promise<{ success: boolean; screening: AiScreeningRecord }> {
-  return apiRequest('/api/ai-screening/start', {
+  mode?: 'call_now' | 'schedule';
+  scheduledAtIso?: string;
+  note?: string;
+  notifyWhatsApp?: boolean;
+  phone?: string;
+  whatsappSessionId?: string;
+  whatsappSessionPasscode?: string;
+}): Promise<StartScreeningCallResult> {
+  const res = await apiRequest<StartScreeningCallResult>('/api/ai-screening/start', {
     method: 'POST',
     body: JSON.stringify({
-      ...params,
+      candidateId: params.candidateId,
+      jobId: params.jobId,
+      candidateEmail: params.candidateEmail,
+      language: params.language,
+      maxDurationSeconds: params.maxDurationSeconds,
+      questions: params.questions,
+      bypassMatchGate: params.bypassMatchGate,
+      bypassPreScreenGate: params.bypassPreScreenGate,
+      mode: params.mode || 'call_now',
+      scheduledAtIso: params.scheduledAtIso,
+      note: params.note,
       confirmed: true,
     }),
   });
+
+  if (params.mode === 'schedule' && res.whatsappMessage) {
+    const waResult = await trySendWhatsAppWithFallback({
+      phone: params.phone || res.candidatePhone || res.screening?.candidate_phone || '',
+      message: res.whatsappMessage,
+      whatsappSessionId: params.whatsappSessionId,
+      whatsappSessionPasscode: params.whatsappSessionPasscode,
+      attemptGateway: Boolean(params.notifyWhatsApp),
+    });
+    return {
+      ...res,
+      deliveryMode: waResult.deliveryMode,
+      whatsappError: waResult.whatsappError,
+      whatsappWebUrl: waResult.whatsappWebUrl,
+    };
+  }
+
+  return {
+    ...res,
+    deliveryMode: 'none',
+    whatsappError: null,
+    whatsappWebUrl: null,
+  };
 }
 
 export async function getAiScreening(screeningId: string, sync = false) {

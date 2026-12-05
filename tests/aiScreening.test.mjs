@@ -42,6 +42,7 @@ import {
   executeRescheduleAction,
   executeDueScheduledScreenings,
   reconcileUnsignedAttemptWebhook,
+  saveScheduledScreeningRecord,
 } from '../api/ai-screening.js';
 
 function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
@@ -489,10 +490,22 @@ test('Scenario 12 & Security: Blocks cross-recruiter access, missing consent, in
     (err) => err.code === 'DUPLICATE_ACTIVE_CALL'
   );
 
-  // Cost estimation
+  // Cost estimation (₹3.50 AI + ₹0.40 telephony = ₹3.90 base + ₹2.00 profit = ₹5.90/min)
+  const costZero = computeEstimatedCostInr(0);
+  assert.equal(costZero.totalCostInr, 0);
+
   const cost = computeEstimatedCostInr(125); // 3 billable minutes
   assert.equal(cost.billableMinutes, 3);
-  assert.ok(cost.totalCostInr > 0);
+  assert.equal(cost.sarvamCostInr, 10.5);
+  assert.equal(cost.telephonyCostInr, 1.2);
+  assert.equal(cost.baseCostInr, 11.7);
+  assert.equal(cost.marginInr, 6);
+  assert.equal(cost.totalCostInr, 17.7);
+
+  const cost5m = computeEstimatedCostInr(300); // 5 billable minutes
+  assert.equal(cost5m.billableMinutes, 5);
+  assert.equal(cost5m.marginInr, 10);
+  assert.equal(cost5m.totalCostInr, 29.5);
 });
 
 test('Scenario 13: Sarvam outbound payload includes webhook_config.url and surfaces 422 details cleanly', async () => {
@@ -1526,4 +1539,55 @@ test('Scenario 25: Sync uses screening sarvam_agent_id, emits live intermediate 
       else process.env[k] = v;
     }
   }
+});
+
+test('Scenario 26: Fresh scheduled call from Start Call creates attempt #1 scheduled slot with scheduled copy', async () => {
+  const actor = {
+    uid: 'rec_1',
+    name: 'Neha HR',
+    email: 'neha@example.com',
+    role: 'recruiter',
+    teamId: 'team_1',
+  };
+  const candidate = {
+    id: 'cand_fresh_1',
+    name: 'Kiran Deshmukh',
+    email: 'kiran@example.com',
+    phone: '9876543210',
+    skills: ['React', 'TypeScript', 'Node.js'],
+    totalExperienceYears: 4,
+    recruiterUID: 'rec_1',
+    teamId: 'team_1',
+  };
+  const job = {
+    id: 'job_fe_1',
+    title: 'Frontend Engineer',
+    companyName: 'InterviewXpert',
+    skills: ['React', 'TypeScript'],
+    recruiterUID: 'rec_1',
+    teamId: 'team_1',
+  };
+  const db = createInMemoryDb({});
+  const scheduledIso = new Date(Date.now() + 90 * 60_000).toISOString();
+
+  const res = await saveScheduledScreeningRecord({
+    db,
+    actor,
+    candidate,
+    candidateId: 'cand_fresh_1',
+    job,
+    jobId: 'job_fe_1',
+    normalizedLanguage: 'Auto',
+    requestedMaxDuration: 180,
+    preferredQuestions: [{ id: 'q_1', category: 'job_specific', question: 'Explain your React hooks patterns.' }],
+    scheduledAtRaw: scheduledIso,
+  });
+
+  assert.equal(res.success, true);
+  assert.equal(res.mode, 'schedule');
+  assert.equal(res.screening.call_status, 'scheduled');
+  assert.equal(res.screening.attempt_number, 1);
+  assert.equal(res.screening.rescheduled_from_id, null);
+  assert.equal(res.screening.scheduled_for, scheduledIso);
+  assert.ok(res.whatsappMessage.includes('has scheduled your short AI phone screening call'));
 });

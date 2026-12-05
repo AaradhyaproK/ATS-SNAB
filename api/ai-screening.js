@@ -463,6 +463,36 @@ async function handleStart(req, res) {
     throw new HttpError(400, 'Explicit recruiter confirmation is required before placing the outbound AI call.', 'CONFIRMATION_REQUIRED');
   }
 
+  const startMode = String(
+    body.mode || (body.scheduledAtIso || body.scheduledFor ? 'schedule' : 'call_now')
+  )
+    .trim()
+    .toLowerCase();
+
+  if (!['call_now', 'schedule'].includes(startMode)) {
+    throw new HttpError(400, 'mode must be call_now or schedule.', 'INVALID_MODE');
+  }
+
+  if (startMode === 'schedule') {
+    const payload = await saveScheduledScreeningRecord({
+      db,
+      actor,
+      candidate,
+      candidateId,
+      candidateEmailHint,
+      job,
+      jobId,
+      normalizedLanguage,
+      requestedMaxDuration: body.maxDurationSeconds,
+      preferredQuestions: normalizeConfirmedQuestionsInput(body.questions),
+      bypassMatchGate,
+      bypassPreScreenGate,
+      scheduledAtRaw: body.scheduledAtIso || body.scheduledFor || body.scheduled_for,
+      rescheduleNote: String(body.note || body.rescheduleNote || '').trim().slice(0, 300),
+    });
+    return res.status(200).json(payload);
+  }
+
   const { serialized } = await dispatchOutboundSarvamCall({
     db,
     actor,
@@ -482,8 +512,201 @@ async function handleStart(req, res) {
 
   return res.status(200).json({
     success: true,
+    mode: 'call_now',
     screening: serialized,
   });
+}
+
+function normalizeConfirmedQuestionsInput(rawQuestions) {
+  if (!Array.isArray(rawQuestions)) return [];
+  return rawQuestions
+    .map((q, idx) => {
+      const qText = typeof q === 'string' ? q.trim() : String(q?.question || '').trim();
+      if (!qText) return null;
+      return {
+        id: String(q?.id || `q_${idx + 1}`),
+        category: String(q?.category || 'job_specific'),
+        question: qText.slice(0, 350),
+        grounded_in: String(q?.grounded_in || 'recruiter_confirmed'),
+      };
+    })
+    .filter(Boolean)
+    .slice(0, 12);
+}
+
+export async function saveScheduledScreeningRecord({
+  db,
+  actor,
+  candidate,
+  candidateId,
+  candidateEmailHint = '',
+  job,
+  jobId,
+  normalizedLanguage,
+  requestedMaxDuration,
+  preferredQuestions = null,
+  bypassMatchGate = false,
+  bypassPreScreenGate = false,
+  scheduledAtRaw,
+  sourceRef = null,
+  sourceData = null,
+  sourceScreeningId = '',
+  rescheduleNote = '',
+}) {
+  const scheduledForMs = Date.parse(String(scheduledAtRaw || ''));
+  const nowMs = Date.now();
+  const maxFutureMs = nowMs + 30 * 24 * 60 * 60 * 1000;
+
+  if (!Number.isFinite(scheduledForMs) || scheduledForMs < nowMs - 60_000 || scheduledForMs > maxFutureMs) {
+    throw new HttpError(
+      400,
+      'Please choose a valid future schedule date & time within the next 30 days.',
+      'INVALID_SCHEDULE_TIME'
+    );
+  }
+
+  const eligibility = await validateCallEligibility({
+    db,
+    actor,
+    candidate,
+    candidateId,
+    job,
+    jobId,
+    requestedMaxDuration,
+    bypassMatchGate,
+    bypassPreScreenGate,
+  });
+
+  const activeCandidate = eligibility.enrichedCandidate || candidate;
+  const ctx = buildSanitizedScreeningContext(activeCandidate, job);
+  let questions = Array.isArray(preferredQuestions) ? preferredQuestions.filter(Boolean) : [];
+  if (questions.length === 0) {
+    const generated = await generatePersonalizedScreeningQuestions(activeCandidate, job, normalizedLanguage, {
+      maxDurationSeconds: eligibility.maxDurationSeconds,
+      preScreenPassed: eligibility.preScreen?.status === 'passed',
+    });
+    questions = generated.questions;
+  }
+
+  const isUpdatingScheduledDoc = Boolean(sourceData && sourceData.call_status === 'scheduled' && sourceRef);
+  const targetId = isUpdatingScheduledDoc
+    ? sourceScreeningId
+    : `scr_${nowMs}_${crypto.randomBytes(4).toString('hex')}`;
+  const targetRef = isUpdatingScheduledDoc ? sourceRef : db.collection('ai_screenings').doc(targetId);
+  const scheduledForIso = new Date(scheduledForMs).toISOString();
+  const attemptNumber = isUpdatingScheduledDoc
+    ? Number(sourceData?.attempt_number || 1)
+    : sourceData
+      ? Number(sourceData.attempt_number || 1) + 1
+      : 1;
+
+  await supersedeScheduledSlots(db, candidateId, jobId, targetId);
+
+  const scheduledRecord = {
+    id: targetId,
+    candidate_id: String(candidateId),
+    candidate_email: String(candidate.email || candidateEmailHint || sourceData?.candidate_email || '').toLowerCase(),
+    candidate_name: ctx.candidate_name,
+    candidate_phone: eligibility.e164Phone,
+    job_id: String(jobId),
+    job_title: ctx.job_title,
+    company_name: ctx.company_name,
+    recruiter_id: actor.uid,
+    recruiter_name: actor.name,
+    team_id: actor.teamId,
+    share_token: isUpdatingScheduledDoc && sourceData?.share_token ? sourceData.share_token : createShareToken(),
+    share_enabled: true,
+    sarvam_attempt_id: null,
+    sarvam_interaction_id: null,
+    sarvam_agent_id: null,
+    sarvam_app_version: null,
+    language: normalizedLanguage,
+    detected_language: normalizedLanguage,
+    max_duration_seconds: eligibility.maxDurationSeconds,
+    questions_json: questions,
+    sanitized_context_json: ctx,
+    call_status: 'scheduled',
+    call_duration: 0,
+    call_started_at: null,
+    call_ended_at: null,
+    scheduled_for: scheduledForIso,
+    scheduled_for_ms: scheduledForMs,
+    rescheduled_from_id: isUpdatingScheduledDoc
+      ? sourceData?.rescheduled_from_id || null
+      : sourceScreeningId || null,
+    rescheduled_by: actor.uid,
+    rescheduled_by_name: actor.name,
+    reschedule_note: rescheduleNote,
+    attempt_number: attemptNumber,
+    transcript_json: [],
+    extracted_answers_json: createEmptyExtractedAnswers(normalizedLanguage),
+    screening_summary: '',
+    structured_summary_json: null,
+    recording_storage_key: null,
+    recording_status: 'pending',
+    consent_status: eligibility.consent.status,
+    consent_record_id: eligibility.consent.consentRecordId,
+    match_score: eligibility.matchEval?.overallScore ?? null,
+    prescreen_status: eligibility.preScreen?.status || null,
+    bypass_match_gate: Boolean(bypassMatchGate),
+    bypass_prescreen_gate: Boolean(bypassPreScreenGate),
+    recruiter_decision: null,
+    recruiter_notes: '',
+    estimated_cost_inr: 0,
+    usage_finalized: false,
+    created_at: isUpdatingScheduledDoc && sourceData?.created_at ? sourceData.created_at : getServerTimestamp(),
+    updated_at: getServerTimestamp(),
+    created_at_ms: nowMs,
+    updated_at_ms: nowMs,
+  };
+
+  await targetRef.set(scheduledRecord, { merge: true });
+
+  if (sourceRef && sourceData && !isUpdatingScheduledDoc) {
+    await sourceRef.set(
+      {
+        rescheduled_to_id: targetId,
+        rescheduled_for: scheduledForIso,
+        rescheduled_for_ms: scheduledForMs,
+        rescheduled_at: new Date(nowMs).toISOString(),
+        reschedule_count: Number(sourceData.reschedule_count || 0) + 1,
+        updated_at: getServerTimestamp(),
+        updated_at_ms: nowMs,
+      },
+      { merge: true }
+    );
+  }
+
+  await db.collection('auditLogs').add({
+    teamId: actor.teamId,
+    action: 'ai_voice_screening_scheduled',
+    details: `Scheduled AI Voice Screening (#${attemptNumber}) for ${ctx.candidate_name} (${ctx.job_title}, ${normalizedLanguage}) at ${scheduledForIso}.`,
+    performedBy: {
+      uid: actor.uid,
+      name: actor.name,
+      email: actor.email,
+      role: actor.role,
+    },
+    createdAt: getServerTimestamp(),
+    isoTimestamp: new Date(nowMs).toISOString(),
+  }).catch(() => {});
+
+  const formattedTime = formatScheduledTimeForWhatsApp(scheduledForMs);
+  const whatsappMessage = sourceData
+    ? `Hi ${ctx.candidate_name}, InterviewXpert AI tried calling you regarding the ${ctx.job_title} role at ${ctx.company_name} but missed you. We have rescheduled your short AI phone screening call for ${formattedTime}. Please keep your phone reachable — you can speak comfortably in English, Hindi, or Marathi.`
+    : `Hi ${ctx.candidate_name}, InterviewXpert AI has scheduled your short AI phone screening call for the ${ctx.job_title} role at ${ctx.company_name} on ${formattedTime}. Please keep your phone reachable — you can speak comfortably in English, Hindi, or Marathi.`;
+
+  return {
+    success: true,
+    mode: 'schedule',
+    screening: serializeScreeningForClient({
+      ...scheduledRecord,
+      created_at: new Date(nowMs).toISOString(),
+      updated_at: new Date(nowMs).toISOString(),
+    }),
+    whatsappMessage,
+    candidatePhone: eligibility.e164Phone,
+  };
 }
 
 function formatScheduledTimeForWhatsApp(ms) {
@@ -604,21 +827,7 @@ async function dispatchOutboundSarvamCall({
 
     const activeCandidate = eligibility.enrichedCandidate || candidate;
     const ctx = buildSanitizedScreeningContext(activeCandidate, job);
-    let questions = Array.isArray(preferredQuestions)
-      ? preferredQuestions
-          .map((q, idx) => {
-            const qText = typeof q === 'string' ? q.trim() : String(q?.question || '').trim();
-            if (!qText) return null;
-            return {
-              id: String(q?.id || `q_${idx + 1}`),
-              category: String(q?.category || 'job_specific'),
-              question: qText.slice(0, 350),
-              grounded_in: String(q?.grounded_in || 'recruiter_confirmed'),
-            };
-          })
-          .filter(Boolean)
-          .slice(0, 12)
-      : [];
+    let questions = normalizeConfirmedQuestionsInput(preferredQuestions);
 
     if (questions.length === 0) {
       const generated = await generatePersonalizedScreeningQuestions(activeCandidate, job, normalizedLanguage, {
@@ -908,155 +1117,25 @@ export async function executeRescheduleAction({
   }
 
   // mode === 'schedule'
-  const scheduledAtRaw = body.scheduledAtIso || body.scheduledFor || body.scheduled_for;
-  const scheduledForMs = Date.parse(String(scheduledAtRaw || ''));
-  const nowMs = Date.now();
-  const maxFutureMs = nowMs + 30 * 24 * 60 * 60 * 1000;
-
-  if (!Number.isFinite(scheduledForMs) || scheduledForMs < nowMs - 60_000 || scheduledForMs > maxFutureMs) {
-    throw new HttpError(
-      400,
-      'Please choose a valid future reschedule date & time within the next 30 days.',
-      'INVALID_SCHEDULE_TIME'
-    );
-  }
-
-  const eligibility = await validateCallEligibility({
+  return await saveScheduledScreeningRecord({
     db,
     actor,
     candidate,
     candidateId: sourceData.candidate_id,
+    candidateEmailHint: sourceData.candidate_email || '',
     job,
     jobId: sourceData.job_id,
+    normalizedLanguage,
     requestedMaxDuration,
+    preferredQuestions,
     bypassMatchGate,
     bypassPreScreenGate,
+    scheduledAtRaw: body.scheduledAtIso || body.scheduledFor || body.scheduled_for,
+    sourceRef,
+    sourceData,
+    sourceScreeningId: screeningId,
+    rescheduleNote,
   });
-
-  const activeCandidate = eligibility.enrichedCandidate || candidate;
-  const ctx = buildSanitizedScreeningContext(activeCandidate, job);
-  let questions = preferredQuestions || [];
-  if (questions.length === 0) {
-    const generated = await generatePersonalizedScreeningQuestions(activeCandidate, job, normalizedLanguage, {
-      maxDurationSeconds: eligibility.maxDurationSeconds,
-      preScreenPassed: eligibility.preScreen?.status === 'passed',
-    });
-    questions = generated.questions;
-  }
-
-  const isUpdatingScheduledDoc = sourceData.call_status === 'scheduled';
-  const targetId = isUpdatingScheduledDoc
-    ? screeningId
-    : `scr_${nowMs}_${crypto.randomBytes(4).toString('hex')}`;
-  const targetRef = isUpdatingScheduledDoc ? sourceRef : db.collection('ai_screenings').doc(targetId);
-  const scheduledForIso = new Date(scheduledForMs).toISOString();
-  const attemptNumber = isUpdatingScheduledDoc
-    ? Number(sourceData.attempt_number || 1)
-    : Number(sourceData.attempt_number || 1) + 1;
-
-  await supersedeScheduledSlots(db, sourceData.candidate_id, sourceData.job_id, targetId);
-
-  const scheduledRecord = {
-    id: targetId,
-    candidate_id: sourceData.candidate_id,
-    candidate_email: String(candidate.email || sourceData.candidate_email || '').toLowerCase(),
-    candidate_name: ctx.candidate_name,
-    candidate_phone: eligibility.e164Phone,
-    job_id: sourceData.job_id,
-    job_title: ctx.job_title,
-    company_name: ctx.company_name,
-    recruiter_id: actor.uid,
-    recruiter_name: actor.name,
-    team_id: actor.teamId,
-    share_token: isUpdatingScheduledDoc && sourceData.share_token ? sourceData.share_token : createShareToken(),
-    share_enabled: true,
-    sarvam_attempt_id: null,
-    sarvam_interaction_id: null,
-    sarvam_agent_id: null,
-    sarvam_app_version: null,
-    language: normalizedLanguage,
-    detected_language: normalizedLanguage,
-    max_duration_seconds: eligibility.maxDurationSeconds,
-    questions_json: questions,
-    sanitized_context_json: ctx,
-    call_status: 'scheduled',
-    call_duration: 0,
-    call_started_at: null,
-    call_ended_at: null,
-    scheduled_for: scheduledForIso,
-    scheduled_for_ms: scheduledForMs,
-    rescheduled_from_id: isUpdatingScheduledDoc ? sourceData.rescheduled_from_id || null : screeningId,
-    rescheduled_by: actor.uid,
-    rescheduled_by_name: actor.name,
-    reschedule_note: rescheduleNote,
-    attempt_number: attemptNumber,
-    transcript_json: [],
-    extracted_answers_json: createEmptyExtractedAnswers(normalizedLanguage),
-    screening_summary: '',
-    structured_summary_json: null,
-    recording_storage_key: null,
-    recording_status: 'pending',
-    consent_status: eligibility.consent.status,
-    consent_record_id: eligibility.consent.consentRecordId,
-    match_score: eligibility.matchEval?.overallScore ?? null,
-    prescreen_status: eligibility.preScreen?.status || null,
-    bypass_match_gate: bypassMatchGate,
-    bypass_prescreen_gate: bypassPreScreenGate,
-    recruiter_decision: null,
-    recruiter_notes: '',
-    estimated_cost_inr: 0,
-    usage_finalized: false,
-    created_at: isUpdatingScheduledDoc && sourceData.created_at ? sourceData.created_at : getServerTimestamp(),
-    updated_at: getServerTimestamp(),
-    created_at_ms: nowMs,
-    updated_at_ms: nowMs,
-  };
-
-  await targetRef.set(scheduledRecord, { merge: true });
-
-  if (!isUpdatingScheduledDoc) {
-    await sourceRef.set(
-      {
-        rescheduled_to_id: targetId,
-        rescheduled_for: scheduledForIso,
-        rescheduled_for_ms: scheduledForMs,
-        rescheduled_at: new Date(nowMs).toISOString(),
-        reschedule_count: Number(sourceData.reschedule_count || 0) + 1,
-        updated_at: getServerTimestamp(),
-        updated_at_ms: nowMs,
-      },
-      { merge: true }
-    );
-  }
-
-  await db.collection('auditLogs').add({
-    teamId: actor.teamId,
-    action: 'ai_voice_screening_scheduled',
-    details: `Scheduled AI Voice Screening retry (#${attemptNumber}) for ${ctx.candidate_name} (${ctx.job_title}, ${normalizedLanguage}) at ${scheduledForIso}.`,
-    performedBy: {
-      uid: actor.uid,
-      name: actor.name,
-      email: actor.email,
-      role: actor.role,
-    },
-    createdAt: getServerTimestamp(),
-    isoTimestamp: new Date(nowMs).toISOString(),
-  }).catch(() => {});
-
-  const formattedTime = formatScheduledTimeForWhatsApp(scheduledForMs);
-  const whatsappMessage = `Hi ${ctx.candidate_name}, InterviewXpert AI tried calling you regarding the ${ctx.job_title} role at ${ctx.company_name} but missed you. We have rescheduled your short AI phone screening call for ${formattedTime}. Please keep your phone reachable — you can speak comfortably in English, Hindi, or Marathi.`;
-
-  return {
-    success: true,
-    mode: 'schedule',
-    screening: serializeScreeningForClient({
-      ...scheduledRecord,
-      created_at: new Date(nowMs).toISOString(),
-      updated_at: new Date(nowMs).toISOString(),
-    }),
-    whatsappMessage,
-    candidatePhone: eligibility.e164Phone,
-  };
 }
 
 export async function handleReschedule(req, res, screeningId) {
@@ -2617,6 +2696,8 @@ async function handleUsage(req, res) {
       maxRecordingRetries: policy.maxRecordingRetries,
       sarvamCostPerMinInr: policy.sarvamCostPerMinInr,
       telephonyCostPerMinInr: policy.telephonyCostPerMinInr,
+      platformMarginPerMinInr: policy.platformMarginPerMinInr,
+      billedRatePerMinInr: policy.billedRatePerMinInr,
     },
     daily,
     monthly: {

@@ -35,11 +35,13 @@ import {
 } from '../../services/aiScreeningService';
 import { useMessageBox } from '../MessageBox';
 import RescheduleScreeningDialog, {
+  CallTimingSelector,
   canRescheduleScreeningCall,
   formatScheduledCallDateTime,
   formatShortCallAge,
   getCallStatusBadgeInfo,
   isPendingScreeningCall,
+  toLocalDateTimeInputValue,
 } from './RescheduleScreeningDialog';
 
 export interface AiScreeningCandidateSummary {
@@ -92,7 +94,9 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
   const confirmDialogRef = useRef<HTMLDialogElement | null>(null);
   const consentDialogRef = useRef<HTMLDialogElement | null>(null);
 
-  const [selectedJobId, setSelectedJobId] = useState<string>(job?.id || availableJobs[0]?.id || '');
+  const [selectedJobId, setSelectedJobId] = useState<string>(
+    job?.id || (availableJobs.length === 1 ? availableJobs[0].id : '')
+  );
   const [language, setLanguage] = useState<AiScreeningLanguage>(
     candidate.preferredScreeningLanguage || 'Auto'
   );
@@ -121,6 +125,11 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
   const [savingConsent, setSavingConsent] = useState<boolean>(false);
   const [rescheduleTarget, setRescheduleTarget] = useState<AiScreeningRecord | null>(null);
   const [syncingAttemptId, setSyncingAttemptId] = useState<string>('');
+  const [startCallMode, setStartCallMode] = useState<'call_now' | 'schedule'>('call_now');
+  const [startScheduledLocal, setStartScheduledLocal] = useState<string>(() =>
+    toLocalDateTimeInputValue(Date.now() + 30 * 60 * 1000)
+  );
+  const [startNotifyWhatsApp, setStartNotifyWhatsApp] = useState<boolean>(true);
   const [localConsentGranted, setLocalConsentGranted] = useState<boolean>(
     candidate.aiCallConsentStatus === 'granted'
   );
@@ -133,7 +142,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
   useEffect(() => {
     if (job?.id) {
       setSelectedJobId(job.id);
-    } else if (!selectedJobId && availableJobs.length > 0) {
+    } else if (!selectedJobId && availableJobs.length === 1) {
       setSelectedJobId(availableJobs[0].id);
     }
   }, [job?.id, availableJobs, selectedJobId]);
@@ -288,6 +297,18 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
       return;
     }
 
+    let scheduledAtIso: string | undefined;
+    if (startCallMode === 'schedule') {
+      const parsedMs = new Date(startScheduledLocal).getTime();
+      if (!startScheduledLocal || !Number.isFinite(parsedMs) || parsedMs < Date.now() - 60_000) {
+        const msg = 'Please choose a valid future date & time to schedule the call.';
+        setCallError(msg);
+        messageBox.showError(msg);
+        return;
+      }
+      scheduledAtIso = new Date(parsedMs).toISOString();
+    }
+
     setPlacingCall(true);
     setCallError('');
     try {
@@ -300,12 +321,26 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
         questions: editableQuestions,
         bypassMatchGate: bypassGate,
         bypassPreScreenGate: bypassGate,
+        mode: startCallMode,
+        scheduledAtIso,
+        notifyWhatsApp: startCallMode === 'schedule' && startNotifyWhatsApp,
+        phone: candidate.phone,
       });
 
       confirmDialogRef.current?.close();
-      messageBox.showSuccess(
-        `AI Voice Screening call initiated via Sarvam (Attempt ID: ${res.screening.sarvam_attempt_id}).`
-      );
+      if (startCallMode === 'schedule') {
+        const slotText = formatScheduledCallDateTime(
+          res.screening?.scheduled_for || res.screening?.scheduled_for_ms || scheduledAtIso
+        );
+        messageBox.showSuccess(`AI Voice Screening call scheduled for ${slotText}.`);
+        if (res.whatsappWebUrl && res.deliveryMode !== 'whatsapp_api') {
+          window.open(res.whatsappWebUrl, '_blank', 'noopener,noreferrer');
+        }
+      } else {
+        messageBox.showSuccess(
+          `AI Voice Screening call initiated via Sarvam (Attempt ID: ${res.screening.sarvam_attempt_id}).`
+        );
+      }
       await loadScreenings();
     } catch (err: any) {
       const msg = err?.message || 'Failed to initiate outbound AI call.';
@@ -454,6 +489,11 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
               onChange={(e) => setSelectedJobId(e.target.value)}
               className="mt-0.5 w-full text-xs font-bold bg-transparent text-slate-900 dark:text-white outline-none cursor-pointer truncate"
             >
+              {availableJobs.length > 1 && (
+                <option value="" className="bg-white dark:bg-[#111] text-slate-900 dark:text-white">
+                  Select a job...
+                </option>
+              )}
               {availableJobs.map((j) => (
                 <option key={j.id} value={j.id} className="bg-white dark:bg-[#111] text-slate-900 dark:text-white">
                   {j.title}
@@ -869,6 +909,17 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                   ))}
                 </div>
               </div>
+
+              <CallTimingSelector
+                mode={startCallMode}
+                onModeChange={setStartCallMode}
+                scheduledLocal={startScheduledLocal}
+                onScheduledLocalChange={setStartScheduledLocal}
+                notifyWhatsApp={startNotifyWhatsApp}
+                onNotifyWhatsAppChange={setStartNotifyWhatsApp}
+                legend="When to Place Call"
+                order="call_now_first"
+              />
             </div>
 
             <div className="px-5 py-3.5 border-t border-gray-200 dark:border-white/10 bg-gray-50 dark:bg-[#131317] flex items-center justify-end gap-2.5">
@@ -886,8 +937,22 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                 onClick={handleConfirmPlaceCall}
                 className="inline-flex items-center gap-2 px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold shadow-md disabled:opacity-50 cursor-pointer"
               >
-                {placingCall ? <Loader2 size={14} className="animate-spin" /> : <PhoneCall size={14} />}
-                <span>{placingCall ? 'Placing Outbound Call...' : 'Confirm & Call Candidate Now'}</span>
+                {placingCall ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : startCallMode === 'schedule' ? (
+                  <CalendarClock size={14} />
+                ) : (
+                  <PhoneCall size={14} />
+                )}
+                <span>
+                  {placingCall
+                    ? startCallMode === 'schedule'
+                      ? 'Scheduling Call...'
+                      : 'Placing Outbound Call...'
+                    : startCallMode === 'schedule'
+                      ? 'Confirm & Schedule Call'
+                      : 'Confirm & Call Candidate Now'}
+                </span>
               </button>
             </div>
           </div>

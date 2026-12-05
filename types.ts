@@ -553,6 +553,8 @@ export interface AiScreeningRecord {
     billableMinutes: number;
     sarvamCostInr: number;
     telephonyCostInr: number;
+    baseCostInr?: number;
+    marginInr?: number;
     totalCostInr: number;
   };
   context_summary?: {

@@ -47,6 +47,7 @@ import {
   rescheduleAiScreeningCall,
   ScreeningPreviewResponse,
   startAiVoiceScreeningCall,
+  StartScreeningCallResult,
   submitAiScreeningReview,
   syncAiScreening,
   updateAiScreeningSettings,
@@ -58,11 +59,13 @@ import type {
 } from '../types';
 import { useMessageBox } from '../components/MessageBox';
 import RescheduleScreeningDialog, {
+  CallTimingSelector,
   canRescheduleScreeningCall,
   formatScheduledCallDateTime,
   formatShortCallAge,
   getCallStatusBadgeInfo,
   isPendingScreeningCall,
+  toLocalDateTimeInputValue,
 } from '../components/aiscreening/RescheduleScreeningDialog';
 
 function formatMinutes(seconds = 0) {
@@ -180,6 +183,12 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     whatsappWebUrl: string;
     deliveryMode: string;
   } | null>(null);
+  const [startCallMode, setStartCallMode] = useState<'call_now' | 'schedule'>('call_now');
+  const [startScheduledLocal, setStartScheduledLocal] = useState<string>(() =>
+    toLocalDateTimeInputValue(Date.now() + 30 * 60 * 1000)
+  );
+  const [startNotifyWhatsApp, setStartNotifyWhatsApp] = useState<boolean>(true);
+  const [startScheduledResult, setStartScheduledResult] = useState<StartScreeningCallResult | null>(null);
   const [savingSettings, setSavingSettings] = useState<boolean>(false);
 
   // Search, Filter & Sort state
@@ -780,14 +789,6 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
       setPickerJobs(jobsList);
       setPickerCandidates(candsList);
-      if (jobsList.length > 0 && !selectedJobId) {
-        setSelectedJobId(jobsList[0].id);
-        setJobSearchTerm(jobsList[0].title);
-      }
-      if (candsList.length > 0 && !selectedCandidateId) {
-        setSelectedCandidateId(candsList[0].id);
-        setCandidateSearchTerm(candsList[0].name);
-      }
       setDirectoryLoaded(true);
     } catch (err: any) {
       setCallModalError(err?.message || 'Unable to load jobs and candidates.');
@@ -873,10 +874,18 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   };
 
   const handleOpenCallModal = () => {
+    setSelectedJobId('');
+    setJobSearchTerm('');
+    setSelectedCandidateId('');
+    setCandidateSearchTerm('');
     setPreviewData(null);
     setCallModalError('');
     setBypassGateModal(false);
     setPreScreenModalInfo(null);
+    setStartCallMode('call_now');
+    setStartScheduledLocal(toLocalDateTimeInputValue(Date.now() + 30 * 60 * 1000));
+    setStartNotifyWhatsApp(true);
+    setStartScheduledResult(null);
     setJobDropdownOpen(false);
     setCandDropdownOpen(false);
     callDialogRef.current?.showModal();
@@ -964,7 +973,31 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   };
 
   const handleConfirmPlaceCall = async () => {
-    if (!previewData || !selectedJobId || !selectedCandidateId) return;
+    if (!selectedJobId || !selectedCandidateId) {
+      setCallModalError('Please select both a job and a candidate.');
+      return;
+    }
+    if (startCallMode === 'call_now' && !previewData) {
+      setCallModalError('Please preview questions and check eligibility before placing an immediate call.');
+      return;
+    }
+    if (previewData && !previewData.eligible) {
+      setCallModalError(
+        previewData.blockingReasons?.[0]?.message || 'Candidate is not eligible for this AI screening call.'
+      );
+      return;
+    }
+
+    let scheduledAtIso: string | undefined;
+    if (startCallMode === 'schedule') {
+      const parsedMs = new Date(startScheduledLocal).getTime();
+      if (!startScheduledLocal || !Number.isFinite(parsedMs) || parsedMs < Date.now() - 60_000) {
+        setCallModalError('Please choose a valid future date & time slot to schedule the call.');
+        return;
+      }
+      scheduledAtIso = new Date(parsedMs).toISOString();
+    }
+
     setPlacingCall(true);
     setCallModalError('');
     try {
@@ -974,16 +1007,38 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
         candidateEmail: selectedCandidateObj?.email || undefined,
         language: callLanguage,
         maxDurationSeconds: callMaxDuration,
-        questions: previewData.questions,
+        questions: previewData?.questions || [],
         bypassMatchGate: bypassGateModal,
         bypassPreScreenGate: bypassGateModal,
+        mode: startCallMode,
+        scheduledAtIso,
+        notifyWhatsApp: startCallMode === 'schedule' && startNotifyWhatsApp,
+        phone: selectedCandidateObj?.phone || undefined,
       });
+
+      await loadUsage();
+
+      if (startCallMode === 'schedule') {
+        const slotText = formatScheduledCallDateTime(
+          res.screening?.scheduled_for || res.screening?.scheduled_for_ms || scheduledAtIso
+        );
+        messageBox.showSuccess(
+          `AI screening call scheduled for ${selectedCandidateObj?.name || 'candidate'} (${slotText}).`
+        );
+        if (res.whatsappWebUrl && res.deliveryMode !== 'whatsapp_api') {
+          setStartScheduledResult(res);
+          return;
+        }
+        callDialogRef.current?.close();
+        setPreviewData(null);
+        return;
+      }
+
       callDialogRef.current?.close();
       setPreviewData(null);
       messageBox.showSuccess(
         `AI Voice Screening call placed to ${selectedCandidateObj?.name || 'candidate'}.`
       );
-      await loadUsage();
       if (res?.screening?.id) {
         navigate(`/recruiter/ai-screening/${res.screening.id}`);
       }
@@ -1133,7 +1188,21 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   ₹{Number(usage.monthly.avg_cost_per_candidate_inr || 0).toFixed(2)}
                 </div>
                 <p className="text-[11px] text-[#73766C]">
-                  Rate basis: ₹{usage.limits.sarvamCostPerMinInr}/min AI voice + ₹{usage.limits.telephonyCostPerMinInr}/min telephony
+                  {(() => {
+                    const billedPerMin =
+                      usage.limits.billedRatePerMinInr ??
+                      Number(
+                        (
+                          (usage.limits.sarvamCostPerMinInr || 3.5) +
+                          (usage.limits.telephonyCostPerMinInr || 0.4) +
+                          (usage.limits.platformMarginPerMinInr ?? 2)
+                        ).toFixed(2)
+                      );
+                    const isAdmin = userProfile?.role === 'admin';
+                    return isAdmin
+                      ? `Rate: ₹${billedPerMin.toFixed(2)}/min (₹${usage.limits.sarvamCostPerMinInr} AI + ₹${usage.limits.telephonyCostPerMinInr} tel + ₹${(usage.limits.platformMarginPerMinInr ?? 2).toFixed(2)} profit)`
+                      : `Rate: ₹${billedPerMin.toFixed(2)}/min connected (3m ≈ ₹${(billedPerMin * 3).toFixed(2)} · Missed ₹0)`;
+                  })()}
                 </p>
               </div>
 
@@ -2213,6 +2282,51 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   </div>
                 </div>
 
+                {startScheduledResult ? (
+                  <div className="space-y-3 rounded-xl border border-emerald-300 bg-emerald-50 p-4">
+                    <div className="flex items-start gap-2.5">
+                      <Check size={17} className="text-emerald-700 shrink-0 mt-0.5" />
+                      <div className="space-y-1 text-xs">
+                        <div className="font-black text-emerald-900">
+                          AI Call Scheduled for{' '}
+                          {formatScheduledCallDateTime(
+                            startScheduledResult.screening.scheduled_for ||
+                              startScheduledResult.screening.scheduled_for_ms
+                          )}
+                        </div>
+                        <p className="text-emerald-800">
+                          Added to your Scheduled Retries queue on the dashboard. Notify the candidate on WhatsApp below if you want to give them a heads-up.
+                        </p>
+                      </div>
+                    </div>
+                    {startScheduledResult.whatsappWebUrl && (
+                      <a
+                        href={startScheduledResult.whatsappWebUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold"
+                      >
+                        <MessageSquare size={13} />
+                        <span>Send Reminder on WhatsApp</span>
+                      </a>
+                    )}
+                  </div>
+                ) : (
+                  <CallTimingSelector
+                    mode={startCallMode}
+                    onModeChange={(next) => {
+                      setStartCallMode(next);
+                      setCallModalError('');
+                    }}
+                    scheduledLocal={startScheduledLocal}
+                    onScheduledLocalChange={setStartScheduledLocal}
+                    notifyWhatsApp={startNotifyWhatsApp}
+                    onNotifyWhatsAppChange={setStartNotifyWhatsApp}
+                    legend="When to Place Call"
+                    order="call_now_first"
+                  />
+                )}
+
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
@@ -2409,26 +2523,57 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
           </div>
 
           <div className="px-5 py-3.5 border-t border-[#E4E7DC] bg-[#F8F9F5] flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => callDialogRef.current?.close()}
-              className="px-4 py-2 rounded-xl border border-[#E4E7DC] bg-white text-xs font-bold text-[#111215] cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              onClick={handleConfirmPlaceCall}
-              disabled={!previewData || !previewData.eligible || placingCall}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 disabled:opacity-45 cursor-pointer"
-            >
-              {placingCall ? (
-                <Loader2 size={13} className="animate-spin" />
-              ) : (
-                <PhoneCall size={13} />
-              )}
-              <span>{placingCall ? 'Dialing Candidate...' : 'Confirm & Place Call'}</span>
-            </button>
+            {startScheduledResult ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setStartScheduledResult(null);
+                  setPreviewData(null);
+                  callDialogRef.current?.close();
+                }}
+                className="px-4 py-2 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 cursor-pointer"
+              >
+                Done
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => callDialogRef.current?.close()}
+                  className="px-4 py-2 rounded-xl border border-[#E4E7DC] bg-white text-xs font-bold text-[#111215] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmPlaceCall}
+                  disabled={
+                    !selectedJobId ||
+                    !selectedCandidateId ||
+                    placingCall ||
+                    (previewData ? !previewData.eligible : startCallMode !== 'schedule')
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 disabled:opacity-45 cursor-pointer"
+                >
+                  {placingCall ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : startCallMode === 'schedule' ? (
+                    <CalendarClock size={13} />
+                  ) : (
+                    <PhoneCall size={13} />
+                  )}
+                  <span>
+                    {placingCall
+                      ? startCallMode === 'schedule'
+                        ? 'Scheduling Call...'
+                        : 'Dialing Candidate...'
+                      : startCallMode === 'schedule'
+                        ? 'Confirm & Schedule Call'
+                        : 'Confirm & Place Call'}
+                  </span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       </dialog>
