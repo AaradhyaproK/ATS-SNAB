@@ -1209,13 +1209,7 @@ export async function executeDueScheduledScreenings({
     candidatesToProcess = snap.docs
       .filter((d) => {
         const row = d.data();
-        if (row.call_status !== 'scheduled') return false;
-        if (Number(row.scheduled_for_ms || 0) > nowMs) return false;
-        const lastAttemptMs = Number(row.last_schedule_attempt_ms || 0);
-        if (!forceDialNow && lastAttemptMs && nowMs - lastAttemptMs < 120_000) {
-          return false;
-        }
-        return true;
+        return row.call_status === 'scheduled' && Number(row.scheduled_for_ms || 0) <= nowMs;
       })
       .sort((a, b) => Number(a.data().scheduled_for_ms || 0) - Number(b.data().scheduled_for_ms || 0))
       .slice(0, 10);
@@ -1281,7 +1275,6 @@ export async function executeDueScheduledScreenings({
         .set(
           {
             last_schedule_error: errMsg,
-            last_schedule_attempt_ms: Date.now(),
             ...(permanentCodes.has(errCode)
               ? {
                   call_status: 'failed',
