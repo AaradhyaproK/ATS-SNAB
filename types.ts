@@ -370,7 +370,9 @@ export type AiScreeningCallStatus =
   | 'busy'
   | 'failed'
   | 'consent_declined'
-  | 'disconnected';
+  | 'disconnected'
+  | 'scheduled'
+  | 'cancelled';
 
 export type AiScreeningRecordingStatus =
   | 'pending'
@@ -528,6 +530,18 @@ export interface AiScreeningRecord {
   consent_record_id?: string | null;
   match_score?: number | null;
   prescreen_status?: string | null;
+  scheduled_for?: string | null;
+  scheduled_for_ms?: number | null;
+  rescheduled_from_id?: string | null;
+  rescheduled_to_id?: string | null;
+  rescheduled_for?: string | null;
+  rescheduled_for_ms?: number | null;
+  rescheduled_at?: string | null;
+  reschedule_count?: number;
+  reschedule_note?: string | null;
+  attempt_number?: number;
+  cancelled_at?: string | null;
+  last_schedule_error?: string | null;
   recruiter_decision: AiScreeningRecruiterDecision | null;
   recruiter_notes: string;
   reviewed_by?: string | null;

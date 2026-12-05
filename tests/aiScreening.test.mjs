@@ -38,6 +38,8 @@ import {
   locateScreeningForWebhook,
   locatePublicScreeningByToken,
   serializePublicSharedScreening,
+  executeRescheduleAction,
+  executeDueScheduledScreenings,
 } from '../api/ai-screening.js';
 
 function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
@@ -1052,4 +1054,301 @@ test('Scenario 20-21: Auto-screen blocks <60% match and CTC/Notice/Location disq
     }),
     (err) => err.code === 'PRESCREEN_DISQUALIFIED'
   );
+});
+
+test('Scenario 22: Unanswered / failed calls bypass 15-min cooldown while active and completed calls remain blocked', async () => {
+  const job = {
+    id: 'job_retry',
+    title: 'React Developer',
+    skills: ['React', 'TypeScript'],
+    recruiterUID: 'rec_1',
+    teamId: 'team_1',
+  };
+  const cand = {
+    id: 'cand_retry',
+    name: 'Rohan Sharma',
+    phone: '9876543210',
+    skills: ['React', 'TypeScript'],
+    recruiterUID: 'rec_1',
+    teamId: 'team_1',
+  };
+  const actor = { uid: 'rec_1', name: 'Recruiter', teamId: 'team_1' };
+
+  for (const status of ['no_answer', 'busy', 'failed', 'disconnected', 'scheduled', 'cancelled']) {
+    const db = createInMemoryDb({
+      ai_screenings: {
+        scr_prev: {
+          id: 'scr_prev',
+          candidate_id: 'cand_retry',
+          job_id: 'job_retry',
+          call_status: status,
+          created_at_ms: Date.now() - 30_000,
+        },
+      },
+    });
+    const elig = await validateCallEligibility({
+      db,
+      actor,
+      candidate: cand,
+      candidateId: 'cand_retry',
+      job,
+      jobId: 'job_retry',
+    });
+    assert.equal(elig.e164Phone, '+919876543210', `Expected retryable status ${status} to bypass cooldown`);
+  }
+
+  // Completed call within cooldown window still prevents accidental double-billing
+  const dbCompleted = createInMemoryDb({
+    ai_screenings: {
+      scr_done: {
+        id: 'scr_done',
+        candidate_id: 'cand_retry',
+        job_id: 'job_retry',
+        call_status: 'completed',
+        created_at_ms: Date.now() - 30_000,
+      },
+    },
+  });
+  await assert.rejects(
+    validateCallEligibility({
+      db: dbCompleted,
+      actor,
+      candidate: cand,
+      candidateId: 'cand_retry',
+      job,
+      jobId: 'job_retry',
+    }),
+    (err) => err.code === 'DUPLICATE_COOLDOWN'
+  );
+
+  // Active call still blocks duplicate call
+  const dbActive = createInMemoryDb({
+    ai_screenings: {
+      scr_ring: {
+        id: 'scr_ring',
+        candidate_id: 'cand_retry',
+        job_id: 'job_retry',
+        call_status: 'ringing',
+        created_at_ms: Date.now() - 10_000,
+      },
+    },
+  });
+  await assert.rejects(
+    validateCallEligibility({
+      db: dbActive,
+      actor,
+      candidate: cand,
+      candidateId: 'cand_retry',
+      job,
+      jobId: 'job_retry',
+    }),
+    (err) => err.code === 'DUPLICATE_ACTIVE_CALL'
+  );
+});
+
+test('Scenario 23: End-to-end reschedule workflow (schedule, update time, cancel, and dial due/immediate call)', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'app_default';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918035000000';
+
+  const outboundAttemptIds = [];
+  global.fetch = async (url) => {
+    const attemptId = `att_resched_${outboundAttemptIds.length + 1}`;
+    outboundAttemptIds.push({ url: String(url), attemptId });
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ attempt_id: attemptId }),
+    };
+  };
+
+  try {
+    const actor = {
+      uid: 'rec_1',
+      name: 'Neha HR',
+      email: 'neha@example.com',
+      role: 'recruiter',
+      teamId: 'team_1',
+    };
+    const nowMs = Date.now();
+    const db = createInMemoryDb({
+      resumeDumpCandidates: {
+        cand_noans: {
+          id: 'cand_noans',
+          name: 'Amit Kulkarni',
+          email: 'amit@example.com',
+          phone: '9876501234',
+          skills: ['React', 'Node.js'],
+          totalExperienceYears: 4,
+          recruiterUID: 'rec_1',
+          teamId: 'team_1',
+        },
+      },
+      jobs: {
+        job_fe: {
+          id: 'job_fe',
+          title: 'Frontend Engineer',
+          companyName: 'InterviewXpert',
+          skills: ['React', 'Node.js'],
+          recruiterUID: 'rec_1',
+          teamId: 'team_1',
+        },
+      },
+      ai_screenings: {
+        scr_missed: {
+          id: 'scr_missed',
+          candidate_id: 'cand_noans',
+          candidate_email: 'amit@example.com',
+          candidate_name: 'Amit Kulkarni',
+          candidate_phone: '+919876501234',
+          job_id: 'job_fe',
+          job_title: 'Frontend Engineer',
+          company_name: 'InterviewXpert',
+          recruiter_id: 'rec_1',
+          team_id: 'team_1',
+          language: 'Auto',
+          max_duration_seconds: 180,
+          call_status: 'no_answer',
+          match_score: 85,
+          attempt_number: 1,
+          questions_json: [
+            { id: 'q_1', category: 'job_specific', question: 'Tell me about your React experience.' },
+          ],
+          created_at_ms: nowMs - 60_000,
+        },
+      },
+    });
+
+    // Reject past timestamps
+    await assert.rejects(
+      executeRescheduleAction({
+        db,
+        actor,
+        screeningId: 'scr_missed',
+        body: {
+          mode: 'schedule',
+          scheduledAtIso: new Date(nowMs - 3600_000).toISOString(),
+        },
+      }),
+      (err) => err.code === 'INVALID_SCHEDULE_TIME'
+    );
+
+    // 1. Schedule a retry for +2 hours
+    const slot1Iso = new Date(nowMs + 2 * 3600_000).toISOString();
+    const scheduledRes = await executeRescheduleAction({
+      db,
+      actor,
+      screeningId: 'scr_missed',
+      body: {
+        mode: 'schedule',
+        scheduledAtIso: slot1Iso,
+        note: 'Missed ring 1, retry afternoon',
+      },
+    });
+
+    assert.equal(scheduledRes.success, true);
+    assert.equal(scheduledRes.mode, 'schedule');
+    assert.equal(scheduledRes.screening.call_status, 'scheduled');
+    assert.equal(scheduledRes.screening.rescheduled_from_id, 'scr_missed');
+    assert.equal(scheduledRes.screening.attempt_number, 2);
+    assert.ok(scheduledRes.whatsappMessage.includes('Amit Kulkarni'));
+
+    const parentSnap = await db.collection('ai_screenings').doc('scr_missed').get();
+    assert.equal(parentSnap.data().rescheduled_to_id, scheduledRes.screening.id);
+    assert.equal(outboundAttemptIds.length, 0, 'Scheduling later must not place Sarvam call yet');
+
+    // 2. Edit the scheduled slot time in-place without creating duplicate scheduled record
+    const slot2Iso = new Date(nowMs + 4 * 3600_000).toISOString();
+    const updatedSlot = await executeRescheduleAction({
+      db,
+      actor,
+      screeningId: scheduledRes.screening.id,
+      body: {
+        mode: 'schedule',
+        scheduledAtIso: slot2Iso,
+        language: 'Hindi',
+      },
+    });
+    assert.equal(updatedSlot.screening.id, scheduledRes.screening.id);
+    assert.equal(updatedSlot.screening.language, 'Hindi');
+    assert.equal(updatedSlot.screening.scheduled_for, slot2Iso);
+
+    // 3. Simulate slot becoming due & execute via due processor
+    await db.collection('ai_screenings').doc(scheduledRes.screening.id).set(
+      { scheduled_for_ms: Date.now() - 5_000 },
+      { merge: true }
+    );
+    const dueRun = await executeDueScheduledScreenings({ db, actor });
+    assert.equal(dueRun.totalDueFound, 1);
+    assert.equal(dueRun.executedCount, 1);
+    assert.equal(dueRun.executed[0].id, scheduledRes.screening.id);
+    assert.equal(dueRun.executed[0].call_status, 'initiated');
+    assert.equal(dueRun.executed[0].sarvam_attempt_id, 'att_resched_1');
+    assert.equal(outboundAttemptIds.length, 1);
+
+    // 4. Active initiated call blocks reschedule until it ends in no_answer
+    await assert.rejects(
+      executeRescheduleAction({
+        db,
+        actor,
+        screeningId: 'scr_missed',
+        body: { mode: 'schedule', scheduledAtIso: new Date(Date.now() + 5 * 3600_000).toISOString() },
+      }),
+      (err) => err.code === 'DUPLICATE_ACTIVE_CALL'
+    );
+
+    // Mark attempt #2 as no_answer, then schedule attempt #3 and cancel it
+    await db.collection('ai_screenings').doc(scheduledRes.screening.id).set(
+      { call_status: 'no_answer' },
+      { merge: true }
+    );
+    const futureIso = new Date(Date.now() + 5 * 3600_000).toISOString();
+    const secondSched = await executeRescheduleAction({
+      db,
+      actor,
+      screeningId: 'scr_missed',
+      body: { mode: 'schedule', scheduledAtIso: futureIso },
+    });
+    const cancelled = await executeRescheduleAction({
+      db,
+      actor,
+      screeningId: secondSched.screening.id,
+      method: 'DELETE',
+    });
+    assert.equal(cancelled.mode, 'cancel');
+    assert.equal(cancelled.screening.call_status, 'cancelled');
+
+    // 5. Immediate Call Right Now directly from no_answer
+    const dialNowRes = await executeRescheduleAction({
+      db,
+      actor,
+      screeningId: 'scr_missed',
+      body: { mode: 'call_now' },
+    });
+    assert.equal(dialNowRes.mode, 'call_now');
+    assert.equal(dialNowRes.screening.call_status, 'initiated');
+    assert.equal(dialNowRes.screening.rescheduled_from_id, 'scr_missed');
+    assert.equal(outboundAttemptIds.length, 2);
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });

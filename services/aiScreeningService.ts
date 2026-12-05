@@ -328,6 +328,58 @@ async function publicApiRequest<T>(path: string): Promise<T> {
   return data as T;
 }
 
+async function trySendWhatsAppWithFallback(params: {
+  phone?: string;
+  message: string;
+  whatsappSessionId?: string;
+  whatsappSessionPasscode?: string;
+  attemptGateway?: boolean;
+}): Promise<{
+  deliveryMode: 'whatsapp_api' | 'link_ready' | 'none';
+  whatsappError: string | null;
+  whatsappWebUrl: string;
+}> {
+  const phoneCheck = params.phone ? validatePhoneForWhatsApp(params.phone) : { isValid: false, formatted: '' };
+  const whatsappWebUrl = phoneCheck.isValid
+    ? `https://wa.me/${phoneCheck.formatted}?text=${encodeURIComponent(params.message)}`
+    : `https://wa.me/?text=${encodeURIComponent(params.message)}`;
+
+  if (params.attemptGateway === false) {
+    return { deliveryMode: 'none', whatsappError: null, whatsappWebUrl };
+  }
+
+  let deliveryMode: 'whatsapp_api' | 'link_ready' = 'link_ready';
+  let whatsappError: string | null = null;
+
+  if (phoneCheck.isValid) {
+    try {
+      const waStatus = await fetchWhatsAppStatus(
+        params.whatsappSessionId,
+        params.whatsappSessionPasscode
+      );
+      if (
+        waStatus.status === 'connected' ||
+        waStatus.status === 'CONNECTED' ||
+        waStatus.status === 'READY'
+      ) {
+        const sent = await sendWhatsAppMessage(phoneCheck.formatted, params.message, {
+          sessionId: params.whatsappSessionId,
+          passcode: params.whatsappSessionPasscode,
+        });
+        if (sent.success) {
+          deliveryMode = 'whatsapp_api';
+        } else {
+          whatsappError = sent.error || 'WhatsApp gateway failed to send.';
+        }
+      }
+    } catch {
+      // Gateway unavailable — fall back cleanly to wa.me action
+    }
+  }
+
+  return { deliveryMode, whatsappError, whatsappWebUrl };
+}
+
 export async function dispatchWhatsAppPreScreen(params: {
   candidateId: string;
   jobId: string;
@@ -348,35 +400,12 @@ export async function dispatchWhatsAppPreScreen(params: {
     forceNew: params.forceNew,
   });
 
-  const phoneCheck = params.phone ? validatePhoneForWhatsApp(params.phone) : { isValid: false, formatted: '' };
-  let deliveryMode: 'whatsapp_api' | 'link_ready' = 'link_ready';
-  let whatsappError: string | null = null;
-
-  if (phoneCheck.isValid) {
-    try {
-      const waStatus = await fetchWhatsAppStatus(
-        params.whatsappSessionId,
-        params.whatsappSessionPasscode
-      );
-      if (
-        waStatus.status === 'connected' ||
-        waStatus.status === 'CONNECTED' ||
-        waStatus.status === 'READY'
-      ) {
-        const sent = await sendWhatsAppMessage(phoneCheck.formatted, linkRes.whatsappMessageText, {
-          sessionId: params.whatsappSessionId,
-          passcode: params.whatsappSessionPasscode,
-        });
-        if (sent.success) {
-          deliveryMode = 'whatsapp_api';
-        } else {
-          whatsappError = sent.error || 'WhatsApp gateway failed to send.';
-        }
-      }
-    } catch {
-      // Gateway unavailable — fall back cleanly to shareable link + wa.me action
-    }
-  }
+  const waResult = await trySendWhatsAppWithFallback({
+    phone: params.phone,
+    message: linkRes.whatsappMessageText,
+    whatsappSessionId: params.whatsappSessionId,
+    whatsappSessionPasscode: params.whatsappSessionPasscode,
+  });
 
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
@@ -386,16 +415,93 @@ export async function dispatchWhatsAppPreScreen(params: {
     // Non-blocking if browser rejects clipboard without focus
   }
 
-  const whatsappWebUrl = phoneCheck.isValid
-    ? `https://wa.me/${phoneCheck.formatted}?text=${encodeURIComponent(linkRes.whatsappMessageText)}`
-    : `https://wa.me/?text=${encodeURIComponent(linkRes.whatsappMessageText)}`;
-
   return {
     ...linkRes,
-    deliveryMode,
-    whatsappError,
-    whatsappWebUrl,
+    deliveryMode: waResult.deliveryMode === 'none' ? 'link_ready' : waResult.deliveryMode,
+    whatsappError: waResult.whatsappError,
+    whatsappWebUrl: waResult.whatsappWebUrl,
   };
+}
+
+export interface RescheduleScreeningParams {
+  mode: 'call_now' | 'schedule' | 'cancel';
+  scheduledAtIso?: string;
+  language?: AiScreeningLanguage;
+  maxDurationSeconds?: number;
+  note?: string;
+  notifyWhatsApp?: boolean;
+  phone?: string;
+  whatsappSessionId?: string;
+  whatsappSessionPasscode?: string;
+}
+
+export interface RescheduleScreeningResponse {
+  success: boolean;
+  mode: 'call_now' | 'schedule' | 'cancel';
+  screening: AiScreeningRecord;
+  whatsappMessage?: string;
+  candidatePhone?: string;
+  deliveryMode?: 'whatsapp_api' | 'link_ready' | 'none';
+  whatsappError?: string | null;
+  whatsappWebUrl?: string | null;
+}
+
+export async function rescheduleAiScreeningCall(
+  screeningId: string,
+  params: RescheduleScreeningParams
+): Promise<RescheduleScreeningResponse> {
+  const res = await apiRequest<RescheduleScreeningResponse>(
+    `/api/ai-screening/${encodeURIComponent(screeningId)}/reschedule`,
+    {
+      method: params.mode === 'cancel' ? 'DELETE' : 'POST',
+      body: JSON.stringify({
+        mode: params.mode,
+        scheduledAtIso: params.scheduledAtIso,
+        language: params.language,
+        maxDurationSeconds: params.maxDurationSeconds,
+        note: params.note,
+      }),
+    }
+  );
+
+  if (params.mode === 'schedule' && res.whatsappMessage) {
+    const waResult = await trySendWhatsAppWithFallback({
+      phone: params.phone || res.candidatePhone || res.screening?.candidate_phone || '',
+      message: res.whatsappMessage,
+      whatsappSessionId: params.whatsappSessionId,
+      whatsappSessionPasscode: params.whatsappSessionPasscode,
+      attemptGateway: Boolean(params.notifyWhatsApp),
+    });
+    return {
+      ...res,
+      deliveryMode: waResult.deliveryMode,
+      whatsappError: waResult.whatsappError,
+      whatsappWebUrl: waResult.whatsappWebUrl,
+    };
+  }
+
+  return {
+    ...res,
+    deliveryMode: 'none',
+    whatsappError: null,
+    whatsappWebUrl: null,
+  };
+}
+
+export async function processDueScheduledScreenings(
+  params: { screeningId?: string; forceDialNow?: boolean } = {}
+) {
+  return apiRequest<{
+    success: boolean;
+    totalDueFound: number;
+    executedCount: number;
+    failedCount: number;
+    executed: AiScreeningRecord[];
+    failed: Array<{ id: string; code: string; error: string }>;
+  }>('/api/ai-screening/process-scheduled', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
 }
 
 export async function getPublicAiScreeningReport(shareToken: string) {

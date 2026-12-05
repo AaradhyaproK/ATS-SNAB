@@ -612,7 +612,16 @@ export async function validateCallEligibility({
           ? s.created_at.toMillis()
           : s.created_at_ms || 0;
 
-      if (createdAtMs && nowMs - createdAtMs < cooldownMs && s.call_status !== 'failed') {
+      const retryableStatuses = new Set([
+        'failed',
+        'no_answer',
+        'busy',
+        'disconnected',
+        'scheduled',
+        'cancelled',
+      ]);
+
+      if (createdAtMs && nowMs - createdAtMs < cooldownMs && !retryableStatuses.has(s.call_status)) {
         const waitMins = Math.max(1, Math.ceil((cooldownMs - (nowMs - createdAtMs)) / 60000));
         throw new HttpError(
           409,

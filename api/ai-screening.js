@@ -114,6 +114,7 @@ function parseRoute(req) {
   if (pathname === '/api/ai-screening/usage') return { route: 'usage', id: '' };
   if (pathname === '/api/ai-screening/consent') return { route: 'consent', id: '' };
   if (pathname === '/api/ai-screening/settings') return { route: 'settings', id: '' };
+  if (pathname === '/api/ai-screening/process-scheduled') return { route: 'process-scheduled', id: '' };
   if (pathname === '/api/ai-screening/prescreen/create') return { route: 'prescreen-create', id: '' };
 
   let m = pathname.match(/^\/api\/ai-screening\/public\/prescreen\/([^/]+)$/);
@@ -139,6 +140,9 @@ function parseRoute(req) {
 
   m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/sync$/);
   if (m) return { route: 'sync', id: decodeURIComponent(m[1]) };
+
+  m = pathname.match(/^\/api\/ai-screening\/([^/]+)\/reschedule$/);
+  if (m) return { route: 'reschedule', id: decodeURIComponent(m[1]) };
 
   m = pathname.match(/^\/api\/ai-screening\/([^/]+)$/);
   if (m) return { route: 'detail', id: decodeURIComponent(m[1]) };
@@ -168,6 +172,10 @@ function serializeScreeningForClient(docData) {
 
   return {
     ...safeFields,
+    scheduled_for: normalizeTs(safeFields.scheduled_for),
+    rescheduled_for: normalizeTs(safeFields.rescheduled_for),
+    rescheduled_at: normalizeTs(safeFields.rescheduled_at),
+    cancelled_at: normalizeTs(safeFields.cancelled_at),
     created_at: normalizeTs(safeFields.created_at) || (safeFields.created_at_ms ? new Date(safeFields.created_at_ms).toISOString() : null),
     updated_at: normalizeTs(safeFields.updated_at) || (safeFields.updated_at_ms ? new Date(safeFields.updated_at_ms).toISOString() : null),
     has_recording: Boolean(recording_storage_key && safeFields.recording_status === 'available'),
@@ -451,6 +459,97 @@ async function handleStart(req, res) {
     throw new HttpError(400, 'Explicit recruiter confirmation is required before placing the outbound AI call.', 'CONFIRMATION_REQUIRED');
   }
 
+  const { serialized } = await dispatchOutboundSarvamCall({
+    db,
+    actor,
+    candidate,
+    candidateId,
+    candidateEmailHint,
+    job,
+    jobId,
+    normalizedLanguage,
+    requestedMaxDuration: body.maxDurationSeconds,
+    preferredQuestions: body.questions,
+    bypassMatchGate,
+    bypassPreScreenGate,
+    req,
+    attemptNumber: 1,
+  });
+
+  return res.status(200).json({
+    success: true,
+    screening: serialized,
+  });
+}
+
+function formatScheduledTimeForWhatsApp(ms) {
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date(ms)) + ' IST';
+  } catch {
+    return new Date(ms).toISOString();
+  }
+}
+
+async function supersedeScheduledSlots(db, candidateId, jobId, excludeScreeningId = '') {
+  const snap = await db
+    .collection('ai_screenings')
+    .where('candidate_id', '==', String(candidateId))
+    .limit(20)
+    .get();
+
+  const nowMs = Date.now();
+  const updates = [];
+  for (const d of snap.docs) {
+    if (d.id === excludeScreeningId) continue;
+    const row = d.data();
+    if (row.job_id !== String(jobId)) continue;
+    if (row.call_status !== 'scheduled') continue;
+    updates.push(
+      d.ref.set(
+        {
+          call_status: 'cancelled',
+          cancelled_at: new Date(nowMs).toISOString(),
+          cancelled_reason: 'superseded_by_new_schedule',
+          updated_at: getServerTimestamp(),
+          updated_at_ms: nowMs,
+        },
+        { merge: true }
+      )
+    );
+  }
+  if (updates.length > 0) {
+    await Promise.all(updates);
+  }
+}
+
+async function dispatchOutboundSarvamCall({
+  db,
+  actor,
+  candidate,
+  candidateId,
+  candidateEmailHint = '',
+  job,
+  jobId,
+  normalizedLanguage,
+  requestedMaxDuration,
+  preferredQuestions = null,
+  bypassMatchGate = false,
+  bypassPreScreenGate = false,
+  req = null,
+  existingScheduledDocRef = null,
+  existingScheduledData = null,
+  rescheduledFromId = null,
+  rescheduleNote = '',
+  attemptNumber = 1,
+}) {
   const eligibility = await validateCallEligibility({
     db,
     actor,
@@ -458,7 +557,7 @@ async function handleStart(req, res) {
     candidateId,
     job,
     jobId,
-    requestedMaxDuration: body.maxDurationSeconds,
+    requestedMaxDuration,
     bypassMatchGate,
     bypassPreScreenGate,
   });
@@ -488,14 +587,21 @@ async function handleStart(req, res) {
     });
   });
 
-  const screeningId = `scr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const screeningId = existingScheduledDocRef?.id || `scr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const screeningRef = db.collection('ai_screenings').doc(screeningId);
 
   try {
+    if (existingScheduledDocRef) {
+      const latestSnap = await screeningRef.get();
+      if (!latestSnap.exists || latestSnap.data()?.call_status !== 'scheduled') {
+        throw new HttpError(409, 'This scheduled screening call has already been processed or cancelled.', 'SCHEDULE_ALREADY_PROCESSED');
+      }
+    }
+
     const activeCandidate = eligibility.enrichedCandidate || candidate;
     const ctx = buildSanitizedScreeningContext(activeCandidate, job);
-    let questions = Array.isArray(body.questions)
-      ? body.questions
+    let questions = Array.isArray(preferredQuestions)
+      ? preferredQuestions
           .map((q, idx) => {
             const qText = typeof q === 'string' ? q.trim() : String(q?.question || '').trim();
             if (!qText) return null;
@@ -529,7 +635,7 @@ async function handleStart(req, res) {
     const sarvamCall = await createSarvamOutboundCall({
       candidatePhone: eligibility.e164Phone,
       agentVariables,
-      webhookUrl: resolveWebhookPublicUrl(req),
+      webhookUrl: req ? resolveWebhookPublicUrl(req) : '',
       maxDurationSeconds: eligibility.maxDurationSeconds,
       metadata: {
         screening_id: screeningId,
@@ -543,17 +649,17 @@ async function handleStart(req, res) {
     const record = {
       id: screeningId,
       candidate_id: candidateId,
-      candidate_email: String(candidate.email || candidateEmailHint || '').toLowerCase(),
+      candidate_email: String(candidate.email || candidateEmailHint || existingScheduledData?.candidate_email || '').toLowerCase(),
       candidate_name: ctx.candidate_name,
       candidate_phone: eligibility.e164Phone,
       job_id: jobId,
       job_title: ctx.job_title,
       company_name: ctx.company_name,
-      recruiter_id: actor.uid,
-      recruiter_name: actor.name,
-      team_id: actor.teamId,
-      share_token: createShareToken(),
-      share_enabled: true,
+      recruiter_id: existingScheduledData?.recruiter_id || actor.uid,
+      recruiter_name: existingScheduledData?.recruiter_name || actor.name,
+      team_id: existingScheduledData?.team_id || actor.teamId,
+      share_token: existingScheduledData?.share_token || createShareToken(),
+      share_enabled: existingScheduledData?.share_enabled !== false,
       sarvam_attempt_id: sarvamCall.attemptId,
       sarvam_interaction_id: null,
       sarvam_agent_id: sarvamCall.appId,
@@ -583,6 +689,14 @@ async function handleStart(req, res) {
       consent_record_id: eligibility.consent.consentRecordId,
       match_score: eligibility.matchEval?.overallScore ?? null,
       prescreen_status: eligibility.preScreen?.status || null,
+      bypass_match_gate: Boolean(bypassMatchGate),
+      bypass_prescreen_gate: Boolean(bypassPreScreenGate),
+      rescheduled_from_id: rescheduledFromId || existingScheduledData?.rescheduled_from_id || null,
+      reschedule_note: rescheduleNote || existingScheduledData?.reschedule_note || '',
+      scheduled_for: existingScheduledData?.scheduled_for || null,
+      scheduled_for_ms: existingScheduledData?.scheduled_for_ms || null,
+      attempt_number: Math.max(1, Number(attemptNumber || existingScheduledData?.attempt_number || 1)),
+      last_schedule_error: null,
       recruiter_decision: null,
       recruiter_notes: '',
       reviewed_by: null,
@@ -595,15 +709,36 @@ async function handleStart(req, res) {
       updated_at_ms: nowMs,
     };
 
-    await screeningRef.set(record);
+    if (existingScheduledDocRef) {
+      await screeningRef.set(record, { merge: true });
+    } else {
+      await screeningRef.set(record);
+    }
 
-    await incrementUsageCounters(db, actor.teamId, { callsInitiated: 1 });
+    if (rescheduledFromId && !existingScheduledDocRef) {
+      const parentRef = db.collection('ai_screenings').doc(rescheduledFromId);
+      const parentSnap = await parentRef.get();
+      const prevCount = parentSnap.exists ? Number(parentSnap.data()?.reschedule_count || 0) : 0;
+      await parentRef.set(
+        {
+          rescheduled_to_id: screeningId,
+          rescheduled_at: new Date(nowMs).toISOString(),
+          reschedule_count: prevCount + 1,
+          updated_at: getServerTimestamp(),
+          updated_at_ms: nowMs,
+        },
+        { merge: true }
+      ).catch(() => {});
+    }
+
+    await supersedeScheduledSlots(db, candidateId, jobId, screeningId).catch(() => {});
+    await incrementUsageCounters(db, record.team_id, { callsInitiated: 1 });
 
     // Audit log
     await db.collection('auditLogs').add({
-      teamId: actor.teamId,
-      action: 'ai_voice_screening_started',
-      details: `Initiated Sarvam AI Voice Screening call for ${ctx.candidate_name} (${ctx.job_title}, ${normalizedLanguage}). Attempt ID: ${sarvamCall.attemptId}`,
+      teamId: record.team_id,
+      action: rescheduledFromId ? 'ai_voice_screening_rescheduled_call' : 'ai_voice_screening_started',
+      details: `${rescheduledFromId ? 'Redialed rescheduled' : 'Initiated'} Sarvam AI Voice Screening call for ${ctx.candidate_name} (${ctx.job_title}, ${normalizedLanguage}). Attempt ID: ${sarvamCall.attemptId}`,
       performedBy: {
         uid: actor.uid,
         name: actor.name,
@@ -614,13 +749,500 @@ async function handleStart(req, res) {
       isoTimestamp: new Date(nowMs).toISOString(),
     }).catch(() => {});
 
-    return res.status(200).json({
-      success: true,
-      screening: serializeScreeningForClient({ ...record, created_at: new Date(nowMs).toISOString(), updated_at: new Date(nowMs).toISOString() }),
+    const serialized = serializeScreeningForClient({
+      ...record,
+      created_at: new Date(nowMs).toISOString(),
+      updated_at: new Date(nowMs).toISOString(),
     });
+    return { record, serialized };
   } finally {
     await lockRef.delete().catch(() => {});
   }
+}
+
+export async function executeRescheduleAction({
+  db,
+  actor,
+  screeningId,
+  body = {},
+  method = 'POST',
+  req = null,
+}) {
+  if (!screeningId) {
+    throw new HttpError(400, 'Screening ID is required.', 'MISSING_ID');
+  }
+
+  const sourceRef = db.collection('ai_screenings').doc(screeningId);
+  const sourceSnap = await sourceRef.get();
+  if (!sourceSnap.exists) {
+    throw new HttpError(404, 'AI screening record not found.', 'NOT_FOUND');
+  }
+
+  const sourceData = sourceSnap.data();
+  if (!canAccessRecord(actor, sourceData)) {
+    throw new HttpError(403, 'You do not have permission to reschedule this AI screening call.', 'FORBIDDEN');
+  }
+
+  const mode =
+    method === 'DELETE'
+      ? 'cancel'
+      : String(body.mode || (body.scheduledAtIso || body.scheduledFor ? 'schedule' : 'call_now'))
+          .trim()
+          .toLowerCase();
+
+  if (!['call_now', 'schedule', 'cancel'].includes(mode)) {
+    throw new HttpError(400, 'mode must be call_now, schedule, or cancel.', 'INVALID_MODE');
+  }
+
+  if (mode === 'cancel') {
+    if (sourceData.call_status !== 'scheduled') {
+      throw new HttpError(409, 'Only scheduled calls can be cancelled.', 'CANNOT_CANCEL');
+    }
+    const nowMs = Date.now();
+    const cancelledAt = new Date(nowMs).toISOString();
+    await sourceRef.set(
+      {
+        call_status: 'cancelled',
+        cancelled_at: cancelledAt,
+        cancelled_by: actor.uid,
+        cancelled_reason: String(body.reason || 'cancelled_by_recruiter').slice(0, 120),
+        updated_at: getServerTimestamp(),
+        updated_at_ms: nowMs,
+      },
+      { merge: true }
+    );
+    const updatedSnap = await sourceRef.get();
+    return {
+      success: true,
+      mode: 'cancel',
+      screening: serializeScreeningForClient({ id: updatedSnap.id, ...updatedSnap.data() }),
+    };
+  }
+
+  if (['initiated', 'ringing', 'in_progress', 'queued'].includes(sourceData.call_status)) {
+    throw new HttpError(
+      409,
+      'This AI screening call is still active. Sync call status before rescheduling.',
+      'CALL_STILL_ACTIVE'
+    );
+  }
+
+  if (sourceData.call_status === 'completed') {
+    throw new HttpError(
+      409,
+      'This AI screening call already completed. Start a new screening call instead if another round is needed.',
+      'CALL_ALREADY_COMPLETED'
+    );
+  }
+
+  const [candidate, job] = await Promise.all([
+    resolveCandidateRecord(db, sourceData.candidate_id, sourceData.candidate_email || ''),
+    resolveJobRecord(db, sourceData.job_id),
+  ]);
+
+  if (!candidate) {
+    throw new HttpError(404, 'Candidate record could not be found.', 'CANDIDATE_NOT_FOUND');
+  }
+  if (!job) {
+    throw new HttpError(404, 'Job description record could not be found.', 'JOB_NOT_FOUND');
+  }
+
+  if (!canRecruiterAccessCandidateAndJob(actor, candidate, job)) {
+    throw new HttpError(403, 'You do not have permission to screen this candidate for this job.', 'FORBIDDEN');
+  }
+
+  const { label: normalizedLanguage } = normalizeSarvamLanguage(
+    body.language || body.preferredLanguage || sourceData.language
+  );
+  const languageChanged =
+    String(normalizedLanguage || '').toLowerCase() !== String(sourceData.language || '').toLowerCase();
+  const requestedMaxDuration =
+    Number(body.maxDurationSeconds) || Number(sourceData.max_duration_seconds) || undefined;
+  const preferredQuestions =
+    !languageChanged && Array.isArray(sourceData.questions_json) && sourceData.questions_json.length > 0
+      ? sourceData.questions_json
+      : null;
+
+  const rescheduleNote = String(body.note || body.rescheduleNote || '').trim().slice(0, 300);
+  const bypassMatchGate = Boolean(
+    body.bypassMatchGate ?? (sourceData.bypass_match_gate || sourceData.match_score !== undefined)
+  );
+  const bypassPreScreenGate = Boolean(
+    body.bypassPreScreenGate ?? (sourceData.bypass_prescreen_gate || false)
+  );
+
+  if (mode === 'call_now') {
+    const isScheduledDoc = sourceData.call_status === 'scheduled';
+    const { serialized } = await dispatchOutboundSarvamCall({
+      db,
+      actor,
+      candidate,
+      candidateId: sourceData.candidate_id,
+      candidateEmailHint: sourceData.candidate_email || '',
+      job,
+      jobId: sourceData.job_id,
+      normalizedLanguage,
+      requestedMaxDuration,
+      preferredQuestions,
+      bypassMatchGate,
+      bypassPreScreenGate,
+      req,
+      existingScheduledDocRef: isScheduledDoc ? sourceRef : null,
+      existingScheduledData: isScheduledDoc ? sourceData : null,
+      rescheduledFromId: isScheduledDoc ? sourceData.rescheduled_from_id || null : screeningId,
+      rescheduleNote,
+      attemptNumber: isScheduledDoc
+        ? Number(sourceData.attempt_number || 1)
+        : Number(sourceData.attempt_number || 1) + 1,
+    });
+
+    return {
+      success: true,
+      mode: 'call_now',
+      screening: serialized,
+    };
+  }
+
+  // mode === 'schedule'
+  const scheduledAtRaw = body.scheduledAtIso || body.scheduledFor || body.scheduled_for;
+  const scheduledForMs = Date.parse(String(scheduledAtRaw || ''));
+  const nowMs = Date.now();
+  const maxFutureMs = nowMs + 30 * 24 * 60 * 60 * 1000;
+
+  if (!Number.isFinite(scheduledForMs) || scheduledForMs < nowMs - 60_000 || scheduledForMs > maxFutureMs) {
+    throw new HttpError(
+      400,
+      'Please choose a valid future reschedule date & time within the next 30 days.',
+      'INVALID_SCHEDULE_TIME'
+    );
+  }
+
+  const eligibility = await validateCallEligibility({
+    db,
+    actor,
+    candidate,
+    candidateId: sourceData.candidate_id,
+    job,
+    jobId: sourceData.job_id,
+    requestedMaxDuration,
+    bypassMatchGate,
+    bypassPreScreenGate,
+  });
+
+  const activeCandidate = eligibility.enrichedCandidate || candidate;
+  const ctx = buildSanitizedScreeningContext(activeCandidate, job);
+  let questions = preferredQuestions || [];
+  if (questions.length === 0) {
+    const generated = await generatePersonalizedScreeningQuestions(activeCandidate, job, normalizedLanguage, {
+      maxDurationSeconds: eligibility.maxDurationSeconds,
+      preScreenPassed: eligibility.preScreen?.status === 'passed',
+    });
+    questions = generated.questions;
+  }
+
+  const isUpdatingScheduledDoc = sourceData.call_status === 'scheduled';
+  const targetId = isUpdatingScheduledDoc
+    ? screeningId
+    : `scr_${nowMs}_${crypto.randomBytes(4).toString('hex')}`;
+  const targetRef = isUpdatingScheduledDoc ? sourceRef : db.collection('ai_screenings').doc(targetId);
+  const scheduledForIso = new Date(scheduledForMs).toISOString();
+  const attemptNumber = isUpdatingScheduledDoc
+    ? Number(sourceData.attempt_number || 1)
+    : Number(sourceData.attempt_number || 1) + 1;
+
+  await supersedeScheduledSlots(db, sourceData.candidate_id, sourceData.job_id, targetId);
+
+  const scheduledRecord = {
+    id: targetId,
+    candidate_id: sourceData.candidate_id,
+    candidate_email: String(candidate.email || sourceData.candidate_email || '').toLowerCase(),
+    candidate_name: ctx.candidate_name,
+    candidate_phone: eligibility.e164Phone,
+    job_id: sourceData.job_id,
+    job_title: ctx.job_title,
+    company_name: ctx.company_name,
+    recruiter_id: actor.uid,
+    recruiter_name: actor.name,
+    team_id: actor.teamId,
+    share_token: isUpdatingScheduledDoc && sourceData.share_token ? sourceData.share_token : createShareToken(),
+    share_enabled: true,
+    sarvam_attempt_id: null,
+    sarvam_interaction_id: null,
+    sarvam_agent_id: null,
+    sarvam_app_version: null,
+    language: normalizedLanguage,
+    detected_language: normalizedLanguage,
+    max_duration_seconds: eligibility.maxDurationSeconds,
+    questions_json: questions,
+    sanitized_context_json: ctx,
+    call_status: 'scheduled',
+    call_duration: 0,
+    call_started_at: null,
+    call_ended_at: null,
+    scheduled_for: scheduledForIso,
+    scheduled_for_ms: scheduledForMs,
+    rescheduled_from_id: isUpdatingScheduledDoc ? sourceData.rescheduled_from_id || null : screeningId,
+    rescheduled_by: actor.uid,
+    rescheduled_by_name: actor.name,
+    reschedule_note: rescheduleNote,
+    attempt_number: attemptNumber,
+    transcript_json: [],
+    extracted_answers_json: createEmptyExtractedAnswers(normalizedLanguage),
+    screening_summary: '',
+    structured_summary_json: null,
+    recording_storage_key: null,
+    recording_status: 'pending',
+    consent_status: eligibility.consent.status,
+    consent_record_id: eligibility.consent.consentRecordId,
+    match_score: eligibility.matchEval?.overallScore ?? null,
+    prescreen_status: eligibility.preScreen?.status || null,
+    bypass_match_gate: bypassMatchGate,
+    bypass_prescreen_gate: bypassPreScreenGate,
+    recruiter_decision: null,
+    recruiter_notes: '',
+    estimated_cost_inr: 0,
+    usage_finalized: false,
+    created_at: isUpdatingScheduledDoc && sourceData.created_at ? sourceData.created_at : getServerTimestamp(),
+    updated_at: getServerTimestamp(),
+    created_at_ms: nowMs,
+    updated_at_ms: nowMs,
+  };
+
+  await targetRef.set(scheduledRecord, { merge: true });
+
+  if (!isUpdatingScheduledDoc) {
+    await sourceRef.set(
+      {
+        rescheduled_to_id: targetId,
+        rescheduled_for: scheduledForIso,
+        rescheduled_for_ms: scheduledForMs,
+        rescheduled_at: new Date(nowMs).toISOString(),
+        reschedule_count: Number(sourceData.reschedule_count || 0) + 1,
+        updated_at: getServerTimestamp(),
+        updated_at_ms: nowMs,
+      },
+      { merge: true }
+    );
+  }
+
+  await db.collection('auditLogs').add({
+    teamId: actor.teamId,
+    action: 'ai_voice_screening_scheduled',
+    details: `Scheduled AI Voice Screening retry (#${attemptNumber}) for ${ctx.candidate_name} (${ctx.job_title}, ${normalizedLanguage}) at ${scheduledForIso}.`,
+    performedBy: {
+      uid: actor.uid,
+      name: actor.name,
+      email: actor.email,
+      role: actor.role,
+    },
+    createdAt: getServerTimestamp(),
+    isoTimestamp: new Date(nowMs).toISOString(),
+  }).catch(() => {});
+
+  const formattedTime = formatScheduledTimeForWhatsApp(scheduledForMs);
+  const whatsappMessage = `Hi ${ctx.candidate_name}, InterviewXpert AI tried calling you regarding the ${ctx.job_title} role at ${ctx.company_name} but missed you. We have rescheduled your short AI phone screening call for ${formattedTime}. Please keep your phone reachable — you can speak comfortably in English, Hindi, or Marathi.`;
+
+  return {
+    success: true,
+    mode: 'schedule',
+    screening: serializeScreeningForClient({
+      ...scheduledRecord,
+      created_at: new Date(nowMs).toISOString(),
+      updated_at: new Date(nowMs).toISOString(),
+    }),
+    whatsappMessage,
+    candidatePhone: eligibility.e164Phone,
+  };
+}
+
+export async function handleReschedule(req, res, screeningId) {
+  if (req.method !== 'POST' && req.method !== 'DELETE') {
+    throw new HttpError(405, 'Method Not Allowed. Use POST or DELETE.');
+  }
+  const actor = await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const { body } = await readRequestBody(req);
+  const payload = await executeRescheduleAction({
+    db,
+    actor,
+    screeningId,
+    body,
+    method: req.method,
+    req,
+  });
+  return res.status(200).json(payload);
+}
+
+function isAuthorizedCronSecretRequest(req) {
+  const cfg = getSarvamConfig();
+  const cronSecret = String(process.env.CRON_SECRET || '').trim();
+  const onStartSecret = String(cfg.onStartSecret || '').trim();
+  const secrets = [cronSecret, onStartSecret].filter(Boolean);
+  if (secrets.length === 0) return false;
+
+  const hookHeader = String(req.headers?.['x-sarvam-hook-secret'] || req.headers?.['x-hook-secret'] || '').trim();
+  const authHeader = String(req.headers?.authorization || req.headers?.Authorization || '');
+  const bearer = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim() || '';
+  const candidateSecrets = [hookHeader, bearer].filter(Boolean);
+
+  for (const provided of candidateSecrets) {
+    for (const expected of secrets) {
+      const a = Buffer.from(provided, 'utf8');
+      const b = Buffer.from(expected, 'utf8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export async function executeDueScheduledScreenings({
+  db,
+  actor = null,
+  targetScreeningId = '',
+  forceDialNow = false,
+  req = null,
+}) {
+  const nowMs = Date.now();
+  let candidatesToProcess = [];
+  if (targetScreeningId) {
+    const docSnap = await db.collection('ai_screenings').doc(targetScreeningId).get();
+    if (!docSnap.exists) {
+      throw new HttpError(404, 'Scheduled screening record not found.', 'NOT_FOUND');
+    }
+    const row = docSnap.data();
+    if (actor && !canAccessRecord(actor, row)) {
+      throw new HttpError(403, 'Forbidden.', 'FORBIDDEN');
+    }
+    if (row.call_status === 'scheduled' && (forceDialNow || Number(row.scheduled_for_ms || 0) <= nowMs)) {
+      candidatesToProcess = [docSnap];
+    }
+  } else {
+    const snap = actor
+      ? await db.collection('ai_screenings').where('team_id', '==', actor.teamId).limit(100).get()
+      : await db.collection('ai_screenings').where('call_status', '==', 'scheduled').limit(25).get();
+
+    candidatesToProcess = snap.docs
+      .filter((d) => {
+        const row = d.data();
+        return row.call_status === 'scheduled' && Number(row.scheduled_for_ms || 0) <= nowMs;
+      })
+      .sort((a, b) => Number(a.data().scheduled_for_ms || 0) - Number(b.data().scheduled_for_ms || 0))
+      .slice(0, 10);
+  }
+
+  const executed = [];
+  const failed = [];
+
+  for (const docSnap of candidatesToProcess) {
+    const data = docSnap.data();
+    const effActor = actor || {
+      uid: data.recruiter_id || 'system_scheduler',
+      name: data.recruiter_name || 'Auto Scheduler',
+      email: '',
+      role: 'recruiter',
+      teamId: data.team_id || data.recruiter_id || 'default_team',
+      isAdmin: true,
+    };
+
+    try {
+      const [candidate, job] = await Promise.all([
+        resolveCandidateRecord(db, data.candidate_id, data.candidate_email || ''),
+        resolveJobRecord(db, data.job_id),
+      ]);
+      if (!candidate || !job) {
+        throw new HttpError(404, 'Candidate or job record no longer exists.', 'RECORD_MISSING');
+      }
+
+      const { label: normalizedLanguage } = normalizeSarvamLanguage(data.language);
+      const { serialized } = await dispatchOutboundSarvamCall({
+        db,
+        actor: effActor,
+        candidate,
+        candidateId: data.candidate_id,
+        candidateEmailHint: data.candidate_email || '',
+        job,
+        jobId: data.job_id,
+        normalizedLanguage,
+        requestedMaxDuration: data.max_duration_seconds,
+        preferredQuestions: Array.isArray(data.questions_json) ? data.questions_json : null,
+        bypassMatchGate: Boolean(data.bypass_match_gate ?? true),
+        bypassPreScreenGate: Boolean(data.bypass_prescreen_gate ?? false),
+        req,
+        existingScheduledDocRef: docSnap.ref,
+        existingScheduledData: data,
+        rescheduledFromId: data.rescheduled_from_id || null,
+        rescheduleNote: data.reschedule_note || '',
+        attemptNumber: Number(data.attempt_number || 1),
+      });
+      executed.push(serialized);
+    } catch (err) {
+      const permanentCodes = new Set([
+        'CONSENT_DECLINED',
+        'MISSING_PHONE',
+        'INVALID_PHONE',
+        'CANDIDATE_NOT_FOUND',
+        'JOB_NOT_FOUND',
+        'RECORD_MISSING',
+      ]);
+      const errCode = err?.code || 'DISPATCH_FAILED';
+      const errMsg = err?.message || 'Failed to place scheduled call';
+      await docSnap.ref
+        .set(
+          {
+            last_schedule_error: errMsg,
+            ...(permanentCodes.has(errCode)
+              ? {
+                  call_status: 'failed',
+                  call_ended_at: new Date().toISOString(),
+                }
+              : {}),
+            updated_at: getServerTimestamp(),
+            updated_at_ms: Date.now(),
+          },
+          { merge: true }
+        )
+        .catch(() => {});
+      failed.push({ id: docSnap.id, code: errCode, error: errMsg });
+    }
+  }
+
+  return {
+    success: true,
+    totalDueFound: candidatesToProcess.length,
+    executedCount: executed.length,
+    failedCount: failed.length,
+    executed,
+    failed,
+  };
+}
+
+export async function handleProcessScheduled(req, res) {
+  if (req.method !== 'POST' && req.method !== 'GET') {
+    throw new HttpError(405, 'Method Not Allowed. Use POST or GET.');
+  }
+
+  const isCron = isAuthorizedCronSecretRequest(req);
+  if (req.method === 'GET' && !isCron) {
+    throw new HttpError(401, 'Unauthorized cron invocation.', 'UNAUTHORIZED');
+  }
+
+  const actor = isCron ? null : await authenticateRecruiterRequest(req);
+  const db = getAdminDb();
+  const { body } = req.method === 'POST' ? await readRequestBody(req) : { body: {} };
+  const targetScreeningId = String(body.screeningId || req.query?.screeningId || '').trim();
+  const forceDialNow = Boolean(body.forceDialNow);
+
+  const payload = await executeDueScheduledScreenings({
+    db,
+    actor,
+    targetScreeningId,
+    forceDialNow,
+    req,
+  });
+
+  return res.status(200).json(payload);
 }
 
 export async function resolveOnStartScreeningDoc(db, body = {}, query = {}) {
@@ -1849,6 +2471,8 @@ export default async function handler(req, res) {
         return await handleUsage(req, res);
       case 'settings':
         return await handleSettingsUpdate(req, res);
+      case 'process-scheduled':
+        return await handleProcessScheduled(req, res);
       case 'prescreen-create':
         return await handleCreatePreScreen(req, res);
       case 'public-prescreen':
@@ -1869,6 +2493,8 @@ export default async function handler(req, res) {
       case 'sync':
         if (req.method !== 'POST') throw new HttpError(405, 'Method Not Allowed.');
         return await handleGetDetail(req, res, id, true);
+      case 'reschedule':
+        return await handleReschedule(req, res, id);
       case 'transcript':
         return await handleGetTranscript(req, res, id);
       case 'recording':

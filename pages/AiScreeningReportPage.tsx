@@ -6,6 +6,7 @@ import {
   Award,
   Briefcase,
   Building2,
+  CalendarClock,
   Check,
   CheckCircle2,
   Clock,
@@ -53,6 +54,10 @@ import type {
 } from '../types';
 import DayNightToggle from '../components/DayNightToggle';
 import HireXLogo from '../components/HireXLogo';
+import RescheduleScreeningDialog, {
+  canRescheduleScreeningCall,
+  formatScheduledCallDateTime,
+} from '../components/aiscreening/RescheduleScreeningDialog';
 import { useTheme } from '../context/ThemeContext';
 import { useMessageBox } from '../components/MessageBox';
 
@@ -173,6 +178,18 @@ function getCallStatusPresentation(status: AiScreeningRecord['call_status']) {
         label: 'Line Busy',
         classes: 'bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
         icon: <PhoneOff size={13} />,
+      };
+    case 'scheduled':
+      return {
+        label: 'Scheduled Retry',
+        classes: 'bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
+        icon: <CalendarClock size={13} />,
+      };
+    case 'cancelled':
+      return {
+        label: 'Cancelled',
+        classes: 'bg-slate-100 text-slate-800 border-slate-300 dark:bg-white/10 dark:text-gray-300 dark:border-white/20',
+        icon: <XCircle size={13} />,
       };
     case 'consent_declined':
       return {
@@ -388,6 +405,7 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
   // Transcript filters
   const [transcriptSearch, setTranscriptSearch] = useState<string>('');
   const [speakerFilter, setSpeakerFilter] = useState<'all' | 'candidate' | 'ai'>('all');
+  const [rescheduleOpen, setRescheduleOpen] = useState<boolean>(false);
 
   const loadScreening = useCallback(async () => {
     if (isSharedView) {
@@ -860,6 +878,17 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
           <div className="flex items-center gap-2 shrink-0">
             <DayNightToggle />
 
+            {!isSharedView && canRescheduleScreeningCall(screening) && (
+              <button
+                type="button"
+                onClick={() => setRescheduleOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#111215] bg-[#D4F82C] text-[#111215] hover:brightness-95 text-xs font-black cursor-pointer transition-all"
+              >
+                <CalendarClock size={13} />
+                <span>{screening.call_status === 'scheduled' ? 'Reschedule / Dial' : 'Reschedule Call'}</span>
+              </button>
+            )}
+
             {!isSharedView && (
               <button
                 type="button"
@@ -948,8 +977,53 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
                 <Languages size={13} />
                 <span>{resolvedCallLanguage}</span>
               </span>
+
+              {screening.call_status === 'scheduled' && (screening.scheduled_for || screening.scheduled_for_ms) && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border border-sky-300 dark:border-sky-500/30 bg-sky-50 dark:bg-sky-500/15 text-sky-900 dark:text-sky-200">
+                  <CalendarClock size={13} />
+                  <span>For {formatScheduledCallDateTime(screening.scheduled_for || screening.scheduled_for_ms)}</span>
+                </span>
+              )}
+
+              {!isSharedView && screening.rescheduled_to_id && (
+                <Link
+                  to={`/recruiter/ai-screening/${screening.rescheduled_to_id}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold border border-emerald-300 dark:border-emerald-500/30 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-200 hover:underline"
+                >
+                  <RefreshCw size={12} />
+                  <span>View Rescheduled Call →</span>
+                </Link>
+              )}
             </div>
           </div>
+
+          {!isSharedView && canRescheduleScreeningCall(screening) && (
+            <div className="relative z-10 rounded-2xl border border-amber-300 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3 print:hidden">
+              <div className="space-y-0.5 text-xs">
+                <div className="font-black text-[#111215] dark:text-amber-200 flex items-center gap-1.5">
+                  <CalendarClock size={15} className="text-amber-700 dark:text-amber-300" />
+                  <span>
+                    {screening.call_status === 'scheduled'
+                      ? `Scheduled Retry for ${formatScheduledCallDateTime(
+                          screening.scheduled_for || screening.scheduled_for_ms
+                        )}`
+                      : `Call ended as "${statusMeta.label}" — Reschedule for Later or Dial Right Now`}
+                  </span>
+                </div>
+                <p className="text-[#575A51] dark:text-amber-100/80">
+                  Unanswered calls bypass the 15-minute cooldown so you can immediately schedule a callback slot or redial the candidate.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRescheduleOpen(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 cursor-pointer shrink-0"
+              >
+                <CalendarClock size={13} />
+                <span>{screening.call_status === 'scheduled' ? 'Dial Now / Change Time' : 'Reschedule Call'}</span>
+              </button>
+            </div>
+          )}
 
           {/* 12-Col Hero Body */}
           <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
@@ -1712,6 +1786,46 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
             )}
           </section>
       </main>
+
+      {!isSharedView && (
+        <RescheduleScreeningDialog
+          screening={rescheduleOpen ? screening : null}
+          onClose={() => setRescheduleOpen(false)}
+          onSuccess={async (res) => {
+            if (res.mode === 'call_now') {
+              messageBox.showSuccess(`Redialing ${res.screening.candidate_name} right now!`);
+              if (res.screening.id !== screening.id) {
+                navigate(`/recruiter/ai-screening/${res.screening.id}`);
+              } else {
+                setScreening(res.screening);
+              }
+            } else if (res.mode === 'cancel') {
+              messageBox.showSuccess('Scheduled retry cancelled.');
+              setScreening(res.screening);
+            } else {
+              messageBox.showSuccess(
+                `Scheduled retry for ${formatScheduledCallDateTime(
+                  res.screening.scheduled_for || res.screening.scheduled_for_ms
+                )}.`
+              );
+              if (res.screening.id !== screening.id) {
+                setScreening((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        rescheduled_to_id: res.screening.id,
+                        rescheduled_for: res.screening.scheduled_for || null,
+                        rescheduled_for_ms: res.screening.scheduled_for_ms || null,
+                      }
+                    : prev
+                );
+              } else {
+                setScreening(res.screening);
+              }
+            }
+          }}
+        />
+      )}
     </div>
   );
 };

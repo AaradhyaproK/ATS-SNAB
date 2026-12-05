@@ -6,6 +6,7 @@ import {
   ArrowUpDown,
   Award,
   Briefcase,
+  CalendarClock,
   Check,
   ChevronDown,
   Clock,
@@ -41,7 +42,9 @@ import {
   getAiScreeningRecordingSignedUrl,
   getAiScreeningUsage,
   previewAiVoiceScreening,
+  processDueScheduledScreenings,
   recordDocumentedAiConsent,
+  rescheduleAiScreeningCall,
   ScreeningPreviewResponse,
   startAiVoiceScreeningCall,
   submitAiScreeningReview,
@@ -53,6 +56,10 @@ import type {
   AiScreeningRecruiterDecision,
 } from '../types';
 import { useMessageBox } from '../components/MessageBox';
+import RescheduleScreeningDialog, {
+  canRescheduleScreeningCall,
+  formatScheduledCallDateTime,
+} from '../components/aiscreening/RescheduleScreeningDialog';
 
 function formatMinutes(seconds = 0) {
   const mins = (Number(seconds) || 0) / 60;
@@ -177,6 +184,19 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const [scoreFilter, setScoreFilter] = useState<ScoreFilterOption>('all');
   const [decisionFilter, setDecisionFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
+  const [rescheduleTarget, setRescheduleTarget] = useState<AiScreeningRecord | null>(null);
+  const [dialingDue, setDialingDue] = useState<boolean>(false);
+  const [dialingRowId, setDialingRowId] = useState<string>('');
+
+  const scheduledCalls = useMemo(
+    () => (usage?.recentCalls || []).filter((c) => c.call_status === 'scheduled'),
+    [usage?.recentCalls]
+  );
+
+  const dueScheduledCalls = useMemo(
+    () => scheduledCalls.filter((c) => Number(c.scheduled_for_ms || 0) <= Date.now()),
+    [scheduledCalls]
+  );
 
   const loadUsage = async () => {
     setLoading(true);
@@ -394,6 +414,48 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
       messageBox.showError(err?.message || 'Failed to update recruiter decision.');
     } finally {
       setSavingDecisionId('');
+    }
+  };
+
+  const handleDialDueScheduled = async () => {
+    if (dialingDue) return;
+    setDialingDue(true);
+    try {
+      const res = await processDueScheduledScreenings();
+      await loadUsage();
+      if (res.executedCount > 0) {
+        messageBox.showSuccess(
+          `Dialed ${res.executedCount} scheduled AI screening call${res.executedCount === 1 ? '' : 's'}${res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''}.`
+        );
+      } else if (res.failedCount > 0) {
+        messageBox.showError(
+          res.failed[0]?.error || `Failed to launch ${res.failedCount} scheduled call(s).`
+        );
+      } else {
+        messageBox.showSuccess('No due scheduled calls to launch right now.');
+      }
+    } catch (err: any) {
+      messageBox.showError(err?.message || 'Failed to launch due scheduled calls.');
+    } finally {
+      setDialingDue(false);
+    }
+  };
+
+  const handleDialScheduledRowNow = async (
+    e: React.MouseEvent,
+    call: AiScreeningRecord
+  ) => {
+    e.stopPropagation();
+    if (dialingRowId) return;
+    setDialingRowId(call.id);
+    try {
+      await rescheduleAiScreeningCall(call.id, { mode: 'call_now' });
+      messageBox.showSuccess(`Dialing ${call.candidate_name} right now!`);
+      await loadUsage();
+    } catch (err: any) {
+      messageBox.showError(err?.message || 'Failed to dial scheduled call.');
+    } finally {
+      setDialingRowId('');
     }
   };
 
@@ -1106,6 +1168,50 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
               </div>
             </div>
 
+            {/* Scheduled Retries Banner */}
+            {scheduledCalls.length > 0 && (
+              <div className="rounded-2xl border border-amber-300 bg-amber-50/90 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="size-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0">
+                    <CalendarClock size={17} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-black text-[#111215]">
+                      {scheduledCalls.length} Rescheduled AI Call{scheduledCalls.length === 1 ? '' : 's'} Queued
+                      {dueScheduledCalls.length > 0 && (
+                        <span className="ml-2 inline-flex items-center px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold">
+                          {dueScheduledCalls.length} Due Now
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#575A51] mt-0.5">
+                      Candidates who missed earlier rings are queued for retry. Dial due calls anytime with one click.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('scheduled')}
+                    className="px-3 py-1.5 rounded-xl border border-amber-400/60 bg-white text-[#111215] text-xs font-bold hover:bg-amber-100/60 cursor-pointer"
+                  >
+                    Filter Scheduled ({scheduledCalls.length})
+                  </button>
+                  {dueScheduledCalls.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleDialDueScheduled}
+                      disabled={dialingDue}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 disabled:opacity-50 cursor-pointer"
+                    >
+                      {dialingDue ? <Loader2 size={13} className="animate-spin" /> : <PhoneCall size={13} />}
+                      <span>{dialingDue ? 'Dialing...' : `Dial ${dueScheduledCalls.length} Due Now`}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {/* Recent Calls Table */}
             <div className="rounded-2xl border border-[#E4E7DC] bg-white overflow-hidden shadow-2xs">
               <div className="px-5 py-4 border-b border-[#E4E7DC] flex flex-wrap items-center justify-between gap-2">
@@ -1159,6 +1265,8 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                     <option value="in_progress">In Progress</option>
                     <option value="no_answer">No Answer</option>
                     <option value="busy">Busy</option>
+                    <option value="scheduled">Scheduled Retry</option>
+                    <option value="cancelled">Cancelled</option>
                     <option value="failed">Failed</option>
                     <option value="consent_declined">Consent Declined</option>
                   </select>
@@ -1388,7 +1496,22 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                             </td>
                             <td className="px-4 py-3 font-medium">{call.job_title}</td>
                             <td className="px-4 py-3">{displayCallLanguage(call)}</td>
-                            <td className="px-4 py-3 capitalize font-semibold">{call.call_status.replace(/_/g, ' ')}</td>
+                            <td className="px-4 py-3">
+                              <div className="capitalize font-semibold">{call.call_status.replace(/_/g, ' ')}</div>
+                              {call.call_status === 'scheduled' && (call.scheduled_for || call.scheduled_for_ms) && (
+                                <div className="text-[10px] font-mono text-amber-800 mt-0.5">
+                                  {formatScheduledCallDateTime(call.scheduled_for || call.scheduled_for_ms)}
+                                  {Number(call.scheduled_for_ms || 0) <= Date.now() && (
+                                    <span className="ml-1 font-bold text-rose-700">(Due)</span>
+                                  )}
+                                </div>
+                              )}
+                              {call.call_status !== 'scheduled' && call.rescheduled_to_id && (
+                                <div className="text-[10px] font-semibold text-emerald-700 mt-0.5">
+                                  Rescheduled
+                                </div>
+                              )}
+                            </td>
                             <td className="px-4 py-3">
                               {evaluated && sc ? (
                                 <span
@@ -1466,6 +1589,54 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                             </td>
                             <td className="px-4 py-3 text-right">
                               <div className="inline-flex items-center justify-end gap-1">
+                                {call.call_status === 'scheduled' ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => handleDialScheduledRowNow(e, call)}
+                                      disabled={dialingRowId === call.id}
+                                      title="Dial candidate right now"
+                                      aria-label={`Dial ${call.candidate_name} now`}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#111215] bg-[#D4F82C] hover:brightness-95 text-[#111215] text-[10px] font-black cursor-pointer disabled:opacity-50"
+                                    >
+                                      {dialingRowId === call.id ? (
+                                        <Loader2 size={10} className="animate-spin" />
+                                      ) : (
+                                        <PhoneCall size={10} />
+                                      )}
+                                      <span>{dialingRowId === call.id ? 'Dialing' : 'Dial Now'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setRescheduleTarget(call);
+                                      }}
+                                      title="Edit scheduled time or cancel"
+                                      aria-label={`Edit schedule for ${call.candidate_name}`}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-400/70 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer"
+                                    >
+                                      <CalendarClock size={10} />
+                                      <span>Edit</span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  canRescheduleScreeningCall(call) && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setRescheduleTarget(call);
+                                      }}
+                                      title="Reschedule or redial missed call"
+                                      aria-label={`Reschedule AI call for ${call.candidate_name}`}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-400/70 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer"
+                                    >
+                                      <CalendarClock size={10} />
+                                      <span>Reschedule</span>
+                                    </button>
+                                  )
+                                )}
                                 <button
                                   type="button"
                                   onClick={(e) => handleCopyCallShareLink(e, call)}
@@ -2157,6 +2328,25 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
           </div>
         </div>
       </dialog>
+
+      <RescheduleScreeningDialog
+        screening={rescheduleTarget}
+        onClose={() => setRescheduleTarget(null)}
+        onSuccess={async (res) => {
+          if (res.mode === 'call_now') {
+            messageBox.showSuccess(`Redialing ${res.screening.candidate_name} now.`);
+          } else if (res.mode === 'cancel') {
+            messageBox.showSuccess(`Cancelled scheduled retry for ${res.screening.candidate_name}.`);
+          } else {
+            messageBox.showSuccess(
+              `Rescheduled ${res.screening.candidate_name} for ${formatScheduledCallDateTime(
+                res.screening.scheduled_for || res.screening.scheduled_for_ms
+              )}.`
+            );
+          }
+          await loadUsage();
+        }}
+      />
     </div>
   );
 };

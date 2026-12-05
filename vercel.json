@@ -29,6 +29,10 @@
       "destination": "/api/ai-screening?route=settings"
     },
     {
+      "source": "/api/ai-screening/process-scheduled",
+      "destination": "/api/ai-screening?route=process-scheduled"
+    },
+    {
       "source": "/api/ai-screening/prescreen/create",
       "destination": "/api/ai-screening?route=prescreen-create"
     },
@@ -63,6 +67,10 @@
     {
       "source": "/api/ai-screening/:id/sync",
       "destination": "/api/ai-screening?route=sync&id=:id"
+    },
+    {
+      "source": "/api/ai-screening/:id/reschedule",
+      "destination": "/api/ai-screening?route=reschedule&id=:id"
     },
     {
       "source": "/api/ai-screening/:id",

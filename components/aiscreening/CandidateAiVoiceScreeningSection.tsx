@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
+  CalendarClock,
   Check,
   CheckCircle2,
   Clock,
@@ -32,6 +33,10 @@ import {
   startAiVoiceScreeningCall,
 } from '../../services/aiScreeningService';
 import { useMessageBox } from '../MessageBox';
+import RescheduleScreeningDialog, {
+  canRescheduleScreeningCall,
+  formatScheduledCallDateTime,
+} from './RescheduleScreeningDialog';
 
 export interface AiScreeningCandidateSummary {
   id: string;
@@ -100,6 +105,14 @@ const STATUS_BADGE_MAP: Record<string, { label: string; classes: string }> = {
     label: 'Line Busy',
     classes: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30',
   },
+  scheduled: {
+    label: 'Scheduled Retry',
+    classes: 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-500/30',
+  },
+  cancelled: {
+    label: 'Cancelled',
+    classes: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30',
+  },
   failed: {
     label: 'Failed',
     classes: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
@@ -153,6 +166,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
   const [consentMethod, setConsentMethod] = useState<string>('candidate_written_email');
   const [consentNote, setConsentNote] = useState<string>('');
   const [savingConsent, setSavingConsent] = useState<boolean>(false);
+  const [rescheduleTarget, setRescheduleTarget] = useState<AiScreeningRecord | null>(null);
   const [localConsentGranted, setLocalConsentGranted] = useState<boolean>(
     candidate.aiCallConsentStatus === 'granted'
   );
@@ -624,10 +638,28 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                     </span>
                     <span className="text-[11px] text-gray-500 font-mono">
                       • {item.detected_language || item.language} • {formatDuration(item.call_duration)}
+                      {item.call_status === 'scheduled' && (item.scheduled_for || item.scheduled_for_ms)
+                        ? ` • Scheduled: ${formatScheduledCallDateTime(item.scheduled_for || item.scheduled_for_ms)}`
+                        : ''}
                     </span>
+                    {item.call_status !== 'scheduled' && item.rescheduled_to_id && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                        Rescheduled
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {canRescheduleScreeningCall(item) && (
+                      <button
+                        type="button"
+                        onClick={() => setRescheduleTarget(item)}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                      >
+                        <CalendarClock size={11} />
+                        <span>{item.call_status === 'scheduled' ? 'Reschedule / Dial' : 'Reschedule'}</span>
+                      </button>
+                    )}
                     {item.scorecard_json &&
                       item.scorecard_json.score_band !== 'Not Evaluated' && (
                         <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-[#D4F82C]/60 text-[#111215] border border-[#a8ca12]">
@@ -968,6 +1000,25 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
           </div>
         </form>
       </dialog>
+
+      <RescheduleScreeningDialog
+        screening={rescheduleTarget}
+        onClose={() => setRescheduleTarget(null)}
+        onSuccess={async (res) => {
+          if (res.mode === 'call_now') {
+            messageBox.showSuccess(`Dialing ${candidate.name} now!`);
+          } else if (res.mode === 'cancel') {
+            messageBox.showSuccess('Scheduled AI screening retry cancelled.');
+          } else {
+            messageBox.showSuccess(
+              `AI screening call rescheduled for ${formatScheduledCallDateTime(
+                res.screening.scheduled_for || res.screening.scheduled_for_ms
+              )}.`
+            );
+          }
+          await loadScreenings();
+        }}
+      />
     </section>
   );
 };
