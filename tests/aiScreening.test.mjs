@@ -1591,3 +1591,111 @@ test('Scenario 26: Fresh scheduled call from Start Call creates attempt #1 sched
   assert.equal(res.screening.scheduled_for, scheduledIso);
   assert.ok(res.whatsappMessage.includes('has scheduled your short AI phone screening call'));
 });
+
+test('Scenario 27: Cron due processor runs without recruiter actor and respects 2-min failure retry cooldown', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'app_default';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918035000000';
+
+  let callsPlaced = 0;
+  global.fetch = async () => {
+    callsPlaced += 1;
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ attempt_id: `att_cron_${callsPlaced}` }),
+    };
+  };
+
+  try {
+    const nowMs = Date.now();
+    const db = createInMemoryDb({
+      resumeDumpCandidates: {
+        cand_cron_1: {
+          id: 'cand_cron_1',
+          name: 'Sneha Joshi',
+          phone: '9876543219',
+          skills: ['React', 'Node.js'],
+          recruiterUID: 'rec_1',
+          teamId: 'team_1',
+        },
+        cand_cron_2: {
+          id: 'cand_cron_2',
+          name: 'Vikram Patil',
+          phone: '9876543220',
+          skills: ['React', 'Node.js'],
+          recruiterUID: 'rec_1',
+          teamId: 'team_1',
+        },
+      },
+      jobs: {
+        job_cron_1: {
+          id: 'job_cron_1',
+          title: 'React Developer',
+          skills: ['React', 'Node.js'],
+          recruiterUID: 'rec_1',
+          teamId: 'team_1',
+        },
+      },
+      ai_screenings: {
+        scr_cron_due: {
+          id: 'scr_cron_due',
+          candidate_id: 'cand_cron_1',
+          candidate_name: 'Sneha Joshi',
+          job_id: 'job_cron_1',
+          job_title: 'React Developer',
+          recruiter_id: 'rec_1',
+          team_id: 'team_1',
+          language: 'Auto',
+          call_status: 'scheduled',
+          scheduled_for_ms: nowMs - 10_000,
+          bypass_match_gate: true,
+          questions_json: [{ id: 'q_1', category: 'job_specific', question: 'Describe your React state management.' }],
+        },
+        scr_cron_recent_fail: {
+          id: 'scr_cron_recent_fail',
+          candidate_id: 'cand_cron_2',
+          candidate_name: 'Vikram Patil',
+          job_id: 'job_cron_1',
+          job_title: 'React Developer',
+          recruiter_id: 'rec_1',
+          team_id: 'team_1',
+          language: 'Auto',
+          call_status: 'scheduled',
+          scheduled_for_ms: nowMs - 20_000,
+          last_schedule_attempt_ms: nowMs - 15_000,
+          bypass_match_gate: true,
+          questions_json: [{ id: 'q_1', category: 'job_specific', question: 'Describe your React state management.' }],
+        },
+      },
+    });
+
+    const cronRes = await executeDueScheduledScreenings({ db, actor: null });
+    assert.equal(cronRes.totalDueFound, 1);
+    assert.equal(cronRes.executedCount, 1);
+    assert.equal(cronRes.executed[0].id, 'scr_cron_due');
+    assert.equal(cronRes.executed[0].call_status, 'initiated');
+    assert.equal(callsPlaced, 1);
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

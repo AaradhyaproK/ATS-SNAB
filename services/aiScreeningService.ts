@@ -541,6 +541,27 @@ export async function rescheduleAiScreeningCall(
   };
 }
 
+export const AUTO_DIAL_SCHEDULED_STORAGE_KEY = 'ix_auto_dial_scheduled_calls';
+
+export function getAutoDialScheduledEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return window.localStorage.getItem(AUTO_DIAL_SCHEDULED_STORAGE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setAutoDialScheduledEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(AUTO_DIAL_SCHEDULED_STORAGE_KEY, enabled ? 'true' : 'false');
+    window.dispatchEvent(new CustomEvent('ix_auto_dial_changed', { detail: { enabled } }));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function processDueScheduledScreenings(
   params: { screeningId?: string; forceDialNow?: boolean } = {}
 ) {

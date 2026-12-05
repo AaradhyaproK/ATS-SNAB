@@ -13,11 +13,14 @@ import DashboardSidebar from './ui/dashboard-sidebar';
 import RecruiterRateLimitBanner from './RecruiterRateLimitBanner';
 import WhatsAppConnectModal from './WhatsAppConnectModal';
 import { fetchWhatsAppStatus, getStoredSessionId, getStoredPasscode } from '../services/waSenderService';
+import { useMessageBox } from './MessageBox';
+import { getAutoDialScheduledEnabled, processDueScheduledScreenings } from '../services/aiScreeningService';
 
 const LayoutContent: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
   const { user, userProfile, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
+  const messageBox = useMessageBox();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = React.useState(false);
   const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = React.useState(false);
   const [waRealStatus, setWaRealStatus] = React.useState<'CONNECTED' | 'DISCONNECTED' | 'CHECKING'>('CHECKING');
@@ -78,6 +81,43 @@ const LayoutContent: React.FC<{ children?: React.ReactNode }> = ({ children }) =
   const showRecruiterSidebar = location.pathname.startsWith('/recruiter/') || Boolean(user && userProfile?.role === 'recruiter');
   const isRecruiterPath = showRecruiterSidebar;
   const isRecruiterDashboard = location.pathname === '/recruiter/jobs';
+
+  // Background auto-dialer for due scheduled AI calls across all recruiter pages while app is open
+  React.useEffect(() => {
+    if (!user?.uid || !isRecruiterPath) return;
+    if (location.pathname === '/recruiter/ai-screening') return;
+
+    let cancelled = false;
+    let running = false;
+
+    const tickScheduledCalls = async () => {
+      if (cancelled || running) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (!getAutoDialScheduledEnabled()) return;
+
+      running = true;
+      try {
+        const res = await processDueScheduledScreenings();
+        if (!cancelled && res?.executedCount > 0) {
+          messageBox.showSuccess(
+            `Auto-dialed ${res.executedCount} scheduled AI screening call${res.executedCount === 1 ? '' : 's'}.`
+          );
+        }
+      } catch {
+        // Silent background skip if Sarvam is unconfigured or offline
+      } finally {
+        running = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(tickScheduledCalls, 3000);
+    const interval = window.setInterval(tickScheduledCalls, 45_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [user?.uid, isRecruiterPath, location.pathname]);
   const navigateFromSidebar = React.useCallback((href: string) => {
     setIsMobileMenuOpen(false);
     if (href) {

@@ -41,11 +41,13 @@ import {
   fetchAiScreeningRecordingBlobUrl,
   getAiScreeningRecordingSignedUrl,
   getAiScreeningUsage,
+  getAutoDialScheduledEnabled,
   previewAiVoiceScreening,
   processDueScheduledScreenings,
   recordDocumentedAiConsent,
   rescheduleAiScreeningCall,
   ScreeningPreviewResponse,
+  setAutoDialScheduledEnabled,
   startAiVoiceScreeningCall,
   StartScreeningCallResult,
   submitAiScreeningReview,
@@ -201,6 +203,9 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const [dialingDue, setDialingDue] = useState<boolean>(false);
   const [dialingRowId, setDialingRowId] = useState<string>('');
   const [syncingRowId, setSyncingRowId] = useState<string>('');
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
+  const [autoDialDueEnabled, setAutoDialDueEnabled] = useState<boolean>(() => getAutoDialScheduledEnabled());
+  const attemptedAutoDialKeysRef = useRef<Set<string>>(new Set());
 
   const scheduledCalls = useMemo(
     () => (usage?.recentCalls || []).filter((c) => c.call_status === 'scheduled'),
@@ -208,9 +213,16 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   );
 
   const dueScheduledCalls = useMemo(
-    () => scheduledCalls.filter((c) => Number(c.scheduled_for_ms || 0) <= Date.now()),
-    [scheduledCalls]
+    () => scheduledCalls.filter((c) => Number(c.scheduled_for_ms || 0) <= nowTickMs),
+    [scheduledCalls, nowTickMs]
   );
+
+  const nextScheduledCallMs = useMemo(() => {
+    const futureTimes = scheduledCalls
+      .map((c) => Number(c.scheduled_for_ms || 0))
+      .filter((ms) => ms > nowTickMs);
+    return futureTimes.length > 0 ? Math.min(...futureTimes) : null;
+  }, [scheduledCalls, nowTickMs]);
 
   const pendingCallsCount = useMemo(
     () => (usage?.recentCalls || []).filter((c) => isPendingScreeningCall(c)).length,
@@ -272,6 +284,65 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [pendingCallsCount]);
+
+  // Exact-time clock ticker while scheduled calls exist so due slots auto-trigger on time
+  useEffect(() => {
+    if (scheduledCalls.length === 0) return;
+    setNowTickMs(Date.now());
+    const interval = window.setInterval(() => setNowTickMs(Date.now()), 15_000);
+    let exactTimeout: number | undefined;
+    if (nextScheduledCallMs && nextScheduledCallMs > Date.now()) {
+      const waitMs = Math.min(2_147_000_000, Math.max(500, nextScheduledCallMs - Date.now() + 400));
+      exactTimeout = window.setTimeout(() => setNowTickMs(Date.now()), waitMs);
+    }
+    return () => {
+      window.clearInterval(interval);
+      if (exactTimeout !== undefined) window.clearTimeout(exactTimeout);
+    };
+  }, [scheduledCalls.length, nextScheduledCallMs]);
+
+  // Automatically dial due scheduled calls as soon as their scheduled clock time arrives
+  useEffect(() => {
+    if (!autoDialDueEnabled || dialingDue || dueScheduledCalls.length === 0) return;
+
+    const freshDueKeys = dueScheduledCalls
+      .map((c) => `${c.id}:${c.scheduled_for_ms || 0}:${c.updated_at_ms || 0}`)
+      .filter((k) => !attemptedAutoDialKeysRef.current.has(k));
+
+    if (freshDueKeys.length === 0) return;
+    freshDueKeys.forEach((k) => attemptedAutoDialKeysRef.current.add(k));
+
+    let cancelled = false;
+    const runAutoDial = async () => {
+      setDialingDue(true);
+      try {
+        const res = await processDueScheduledScreenings();
+        await loadUsage({ silent: true });
+        if (!cancelled) {
+          if (res.executedCount > 0) {
+            messageBox.showSuccess(
+              `Auto-dialed ${res.executedCount} scheduled AI screening call${res.executedCount === 1 ? '' : 's'}.`
+            );
+          } else if (res.failedCount > 0) {
+            messageBox.showError(
+              res.failed[0]?.error || `Auto-dial skipped/failed for ${res.failedCount} scheduled call(s).`
+            );
+          }
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          messageBox.showError(err?.message || 'Unable to auto-dial scheduled call.');
+        }
+      } finally {
+        if (!cancelled) setDialingDue(false);
+      }
+    };
+
+    runAutoDial();
+    return () => {
+      cancelled = true;
+    };
+  }, [autoDialDueEnabled, dialingDue, dueScheduledCalls]);
 
   useEffect(() => {
     return () => {
@@ -1304,6 +1375,10 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   <div className="min-w-0">
                     <div className="text-xs font-black text-[#111215]">
                       {scheduledCalls.length} Rescheduled AI Call{scheduledCalls.length === 1 ? '' : 's'} Queued
+                      <span className="ml-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-extrabold">
+                        <span className={`size-1.5 rounded-full ${autoDialDueEnabled ? 'bg-emerald-600 animate-pulse' : 'bg-slate-400'}`} />
+                        <span>{autoDialDueEnabled ? 'Auto-Dial ON' : 'Auto-Dial Paused'}</span>
+                      </span>
                       {dueScheduledCalls.length > 0 && (
                         <span className="ml-2 inline-flex items-center px-2 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold">
                           {dueScheduledCalls.length} Due Now
@@ -1311,11 +1386,33 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                       )}
                     </div>
                     <p className="text-[11px] text-[#575A51] mt-0.5">
-                      Candidates who missed earlier rings are queued for retry. Dial due calls anytime with one click.
+                      {nextScheduledCallMs
+                        ? (() => {
+                            const minsLeft = Math.max(1, Math.ceil((nextScheduledCallMs - nowTickMs) / 60_000));
+                            return autoDialDueEnabled
+                              ? `Next call auto-dials in ~${minsLeft} min while this app stays open.`
+                              : `Next call due in ~${minsLeft} min. Enable Auto-Dial or click Dial Now.`;
+                          })()
+                        : dialingDue
+                          ? 'Dialing due scheduled call(s) now...'
+                          : 'Due calls ready — auto-dial runs when enabled or click Dial Due Now.'}
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-amber-400/60 bg-white text-[#111215] text-[11px] font-bold cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={autoDialDueEnabled}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setAutoDialDueEnabled(checked);
+                        setAutoDialScheduledEnabled(checked);
+                      }}
+                      className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                    />
+                    <span>Auto-dial on time</span>
+                  </label>
                   <button
                     type="button"
                     onClick={() => setStatusFilter('scheduled')}
@@ -1649,7 +1746,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                     {call.call_status === 'scheduled' && (call.scheduled_for || call.scheduled_for_ms) ? (
                                       <div className="text-[10px] font-mono text-amber-800">
                                         {formatScheduledCallDateTime(call.scheduled_for || call.scheduled_for_ms)}
-                                        {Number(call.scheduled_for_ms || 0) <= Date.now() && (
+                                        {Number(call.scheduled_for_ms || 0) <= nowTickMs && (
                                           <span className="ml-1 font-bold text-rose-700">(Due)</span>
                                         )}
                                       </div>
