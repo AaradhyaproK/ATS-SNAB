@@ -12,6 +12,7 @@ import {
   normalizeSarvamLanguage,
   createSarvamOutboundCall,
   verifySarvamWebhookSignature,
+  fetchSarvamAttempts,
 } from './_lib/sarvamClient.js';
 import {
   getShortLivedRecordingUrl,
@@ -40,6 +41,9 @@ import {
   incrementUsageCounters,
 } from './_lib/screeningPolicy.js';
 import {
+  ACTIVE_CALL_STATUSES,
+  isActiveCallStatus,
+  mapSarvamStatus,
   processCompletedOrUpdatedAttempt,
   syncScreeningWithSarvamIfNeeded,
 } from './_lib/screeningSync.js';
@@ -1364,6 +1368,79 @@ export async function locateScreeningForWebhook(db, { metadataScreeningId, attem
   return null;
 }
 
+export async function reconcileUnsignedAttemptWebhook({
+  db,
+  screeningSnap,
+  webhookBody = {},
+  attemptId = null,
+  interactionId = null,
+  webhookStatus = '',
+}) {
+  let synced = await syncScreeningWithSarvamIfNeeded(db, screeningSnap, true);
+  if (synced && !isActiveCallStatus(synced.call_status)) {
+    return { synced, verifiedVia: 'sarvam_analytics_api' };
+  }
+
+  const rawWebhookStatus = String(
+    webhookBody?.status ||
+      webhookBody?.connectivity_status ||
+      webhookBody?.call_status ||
+      webhookBody?.attempt_status ||
+      webhookBody?.completion_status ||
+      webhookBody?.state ||
+      webhookStatus ||
+      ''
+  ).trim();
+
+  if (!rawWebhookStatus || rawWebhookStatus.toLowerCase() === 'unknown') {
+    return { synced, verifiedVia: 'sarvam_analytics_api' };
+  }
+
+  const mapped = mapSarvamStatus(
+    rawWebhookStatus,
+    Number(webhookBody?.duration ?? webhookBody?.duration_in_seconds ?? 0),
+    webhookBody?.final_agent_variables || webhookBody?.agent_variables || {},
+    webhookBody
+  );
+
+  const currentData = synced || screeningSnap.data() || {};
+  if (isActiveCallStatus(mapped)) {
+    const nextInteraction = interactionId || currentData.sarvam_interaction_id || null;
+    if (mapped !== currentData.call_status || nextInteraction !== (currentData.sarvam_interaction_id || null)) {
+      const nowMs = Date.now();
+      const livePatch = {
+        call_status: mapped,
+        sarvam_interaction_id: nextInteraction,
+        updated_at: getServerTimestamp(),
+        updated_at_ms: nowMs,
+      };
+      await screeningSnap.ref.set(livePatch, { merge: true });
+      synced = {
+        id: screeningSnap.id,
+        ...currentData,
+        ...livePatch,
+      };
+    }
+    return { synced, verifiedVia: 'attempt_id_live_webhook' };
+  }
+
+  const updated = await processCompletedOrUpdatedAttempt({
+    db,
+    screeningDocRef: screeningSnap.ref,
+    screeningData: currentData,
+    sarvamPayload: {
+      ...webhookBody,
+      attempt_id: attemptId || currentData.sarvam_attempt_id || null,
+      interaction_id: interactionId || currentData.sarvam_interaction_id || null,
+      status: rawWebhookStatus,
+      needs_analytics_verify: mapped === 'completed',
+    },
+    allowShortRecordingWait: false,
+  });
+
+  return { synced: updated, verifiedVia: 'attempt_id_fast_webhook' };
+}
+
 async function handleWebhook(req, res) {
   if (req.method !== 'POST') {
     throw new HttpError(405, 'Method Not Allowed. Use POST.');
@@ -1446,15 +1523,23 @@ async function handleWebhook(req, res) {
       received_at_ms: Date.now(),
     }, { merge: true }).catch(() => {});
 
-    const synced = await syncScreeningWithSarvamIfNeeded(db, matchedUnsignedSnap, true);
+    const { synced, verifiedVia } = await reconcileUnsignedAttemptWebhook({
+      db,
+      screeningSnap: matchedUnsignedSnap,
+      webhookBody: body,
+      attemptId,
+      interactionId,
+      webhookStatus,
+    });
+
     await eventRef.set({
-      processing_status: 'verified_via_analytics_api',
+      processing_status: verifiedVia,
       processed_at: getServerTimestamp(),
     }, { merge: true }).catch(() => {});
 
     return res.status(200).json({
       received: true,
-      verifiedVia: 'sarvam_analytics_api',
+      verifiedVia,
       eventId: eventHash,
       screeningId: matchedUnsignedSnap.id,
       callStatus: synced?.call_status || null,
@@ -2396,16 +2481,117 @@ async function handleUsage(req, res) {
     getTeamScreeningSettings(db, actor.teamId),
   ]);
 
-  const daily = dailySnap.exists
-    ? dailySnap.data()
+  const sortedDocs = [...recentSnap.docs].sort(
+    (a, b) => (Number(b.data()?.created_at_ms) || 0) - (Number(a.data()?.created_at_ms) || 0)
+  );
+
+  // Sync in-flight or recently unverified calls immediately so /recruiter/ai-screening never lags
+  const nowMs = Date.now();
+  const docsToSync = sortedDocs
+    .filter((d) => {
+      const row = d.data() || {};
+      const st = String(row.call_status || '').toLowerCase();
+      const recSt = String(row.recording_status || '').toLowerCase();
+      const recentEnough = nowMs - (Number(row.created_at_ms) || 0) < 48 * 60 * 60 * 1000;
+      if (!recentEnough) return false;
+      return (
+        ACTIVE_CALL_STATUSES.has(st) ||
+        recSt === 'processing' ||
+        (Boolean(row.needs_analytics_verify) && nowMs - (Number(row.created_at_ms) || 0) < 30 * 60_000)
+      );
+    })
+    .slice(0, 8);
+
+  const syncedById = new Map();
+  let hadStatusTransition = false;
+
+  if (docsToSync.length > 0 && sarvamCfg.configured) {
+    const preloadedAttemptsByApp = new Map();
+    const callSyncDocs = docsToSync.filter((d) => {
+      const row = d.data() || {};
+      return ACTIVE_CALL_STATUSES.has(String(row.call_status || '').toLowerCase()) || Boolean(row.needs_analytics_verify);
+    });
+
+    if (callSyncDocs.length > 0) {
+      const earliestMs = Math.min(
+        ...callSyncDocs.map((d) => Number(d.data()?.created_at_ms) || nowMs - 3600_000)
+      );
+      const startIso = new Date(earliestMs - 120_000).toISOString();
+      const endIso = new Date(nowMs + 120_000).toISOString();
+      const uniqueApps = Array.from(
+        new Set(callSyncDocs.map((d) => String(d.data()?.sarvam_agent_id || '').trim() || '__default__'))
+      );
+
+      await Promise.all(
+        uniqueApps.map(async (appKey) => {
+          try {
+            const resAttempts = await fetchSarvamAttempts({
+              startDatetime: startIso,
+              endDatetime: endIso,
+              page: 1,
+              pageSize: 50,
+              appId: appKey === '__default__' ? null : appKey,
+            });
+            const list = Array.isArray(resAttempts?.items)
+              ? resAttempts.items
+              : Array.isArray(resAttempts)
+                ? resAttempts
+                : [];
+            preloadedAttemptsByApp.set(appKey, list);
+          } catch {
+            // Stale timeout reconciliation inside syncScreeningWithSarvamIfNeeded still proceeds
+          }
+        })
+      );
+    }
+
+    const syncedResults = await Promise.all(
+      docsToSync.map((d) =>
+        syncScreeningWithSarvamIfNeeded(db, d, false, { preloadedAttemptsByApp }).catch(() => ({
+          id: d.id,
+          ...d.data(),
+        }))
+      )
+    );
+
+    syncedResults.forEach((resDoc, idx) => {
+      if (!resDoc) return;
+      syncedById.set(resDoc.id, resDoc);
+      const prevSt = docsToSync[idx].data()?.call_status;
+      if (prevSt && resDoc.call_status && prevSt !== resDoc.call_status) {
+        hadStatusTransition = true;
+      }
+    });
+  } else if (docsToSync.length > 0) {
+    // Even if Sarvam env isn't set locally, still clear stale >3m calls
+    const syncedResults = await Promise.all(
+      docsToSync.map((d) =>
+        syncScreeningWithSarvamIfNeeded(db, d, false).catch(() => ({ id: d.id, ...d.data() }))
+      )
+    );
+    syncedResults.forEach((resDoc) => {
+      if (resDoc) syncedById.set(resDoc.id, resDoc);
+    });
+  }
+
+  let freshDaily = dailySnap;
+  let freshMonthly = monthlySnap;
+  if (hadStatusTransition) {
+    [freshDaily, freshMonthly] = await Promise.all([
+      db.collection('ai_screening_usage_daily').doc(`${actor.teamId}_${dayKey}`).get(),
+      db.collection('ai_screening_usage').doc(`${actor.teamId}_${monthKey}`).get(),
+    ]);
+  }
+
+  const daily = freshDaily.exists
+    ? freshDaily.data()
     : { calls_initiated: 0, calls_connected: 0, calls_failed: 0, total_duration_seconds: 0, estimated_cost_inr: 0 };
-  const monthly = monthlySnap.exists
-    ? monthlySnap.data()
+  const monthly = freshMonthly.exists
+    ? freshMonthly.data()
     : { calls_initiated: 0, calls_connected: 0, calls_failed: 0, total_duration_seconds: 0, estimated_cost_inr: 0 };
 
-  const recentCalls = recentSnap.docs
-    .map((d) => serializeScreeningForClient({ id: d.id, ...d.data() }))
-    .sort((a, b) => (b.created_at_ms || 0) - (a.created_at_ms || 0))
+  const recentCalls = sortedDocs
+    .map((d) => serializeScreeningForClient(syncedById.get(d.id) || { id: d.id, ...d.data() }))
     .slice(0, 100);
 
   const monthlyConnected = Number(monthly.calls_connected || 0);

@@ -30,6 +30,7 @@ import {
   mapSarvamStatus,
   isConnectedCallStatus,
   processCompletedOrUpdatedAttempt,
+  syncScreeningWithSarvamIfNeeded,
 } from '../api/_lib/screeningSync.js';
 import { canAccessRecord } from '../api/_lib/firebaseServer.js';
 import { parseWavMetadata } from '../api/_lib/s3PrivateStorage.js';
@@ -40,6 +41,7 @@ import {
   serializePublicSharedScreening,
   executeRescheduleAction,
   executeDueScheduledScreenings,
+  reconcileUnsignedAttemptWebhook,
 } from '../api/ai-screening.js';
 
 function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
@@ -1344,6 +1346,179 @@ test('Scenario 23: End-to-end reschedule workflow (schedule, update time, cancel
     assert.equal(dialNowRes.screening.call_status, 'initiated');
     assert.equal(dialNowRes.screening.rescheduled_from_id, 'scr_missed');
     assert.equal(outboundAttemptIds.length, 2);
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Scenario 24: Unsigned attempt_id webhook applies live ringing and instant busy/failure status even when Analytics lags', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'app_default';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918035000000';
+
+  // Simulate Analytics API lagging behind live webhook by returning empty items
+  global.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ items: [] }),
+  });
+
+  try {
+    const db = createInMemoryDb({
+      ai_screenings: {
+        scr_fast_1: {
+          id: 'scr_fast_1',
+          sarvam_attempt_id: 'att_fast_1',
+          sarvam_agent_id: 'app_3m_fast',
+          call_status: 'initiated',
+          team_id: 'team_1',
+          language: 'Auto',
+          questions_json: [],
+          sanitized_context_json: {},
+          created_at_ms: Date.now() - 5_000,
+          updated_at_ms: Date.now() - 5_000,
+        },
+      },
+    });
+
+    const snap1 = await db.collection('ai_screenings').doc('scr_fast_1').get();
+    const ringRes = await reconcileUnsignedAttemptWebhook({
+      db,
+      screeningSnap: snap1,
+      attemptId: 'att_fast_1',
+      webhookBody: { attempt_id: 'att_fast_1', status: 'ringing' },
+    });
+    assert.equal(ringRes.verifiedVia, 'attempt_id_live_webhook');
+    assert.equal(ringRes.synced.call_status, 'ringing');
+
+    const snap2 = await db.collection('ai_screenings').doc('scr_fast_1').get();
+    const busyRes = await reconcileUnsignedAttemptWebhook({
+      db,
+      screeningSnap: snap2,
+      attemptId: 'att_fast_1',
+      webhookBody: {
+        attempt_id: 'att_fast_1',
+        status: 'User Busy',
+        failure_reason: 'Callee declined / line busy',
+      },
+    });
+    assert.equal(busyRes.verifiedVia, 'attempt_id_fast_webhook');
+    assert.equal(busyRes.synced.call_status, 'busy');
+    assert.equal(busyRes.synced.failure_reason, 'Callee declined / line busy');
+    assert.equal(busyRes.synced.recording_status, 'not_applicable');
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('Scenario 25: Sync uses screening sarvam_agent_id, emits live intermediate states, and auto-expires hung calls after 3 minutes', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'app_default';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918035000000';
+
+  assert.equal(mapSarvamStatus('User Busy'), 'busy');
+  assert.equal(mapSarvamStatus('ring_timeout'), 'no_answer');
+  assert.equal(mapSarvamStatus('call_rejected'), 'failed');
+  assert.equal(mapSarvamStatus('dialing'), 'ringing');
+  assert.equal(mapSarvamStatus('In Progress'), 'in_progress');
+
+  const analyticsUrls = [];
+  let mockStatus = 'ringing';
+  global.fetch = async (url) => {
+    analyticsUrls.push(String(url));
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          items: [
+            {
+              attempt_id: 'att_3m_custom',
+              connectivity_status: mockStatus,
+            },
+          ],
+        }),
+    };
+  };
+
+  try {
+    const db = createInMemoryDb({
+      ai_screenings: {
+        scr_3m_live: {
+          id: 'scr_3m_live',
+          sarvam_attempt_id: 'att_3m_custom',
+          sarvam_agent_id: 'app_3m_specific',
+          call_status: 'initiated',
+          team_id: 'team_1',
+          language: 'Auto',
+          max_duration_seconds: 180,
+          created_at_ms: Date.now() - 10_000,
+          updated_at_ms: Date.now() - 5_000,
+        },
+        scr_hung_20m: {
+          id: 'scr_hung_20m',
+          sarvam_attempt_id: 'att_missing_forever',
+          sarvam_agent_id: 'app_3m_specific',
+          call_status: 'initiated',
+          team_id: 'team_1',
+          language: 'Auto',
+          max_duration_seconds: 180,
+          created_at_ms: Date.now() - 20 * 60_000,
+          updated_at_ms: Date.now() - 20 * 60_000,
+        },
+      },
+    });
+
+    // 1. Live intermediate progression uses sarvam_agent_id ('app_3m_specific')
+    const snapLive = await db.collection('ai_screenings').doc('scr_3m_live').get();
+    const afterRing = await syncScreeningWithSarvamIfNeeded(db, snapLive, false);
+    assert.equal(afterRing.call_status, 'ringing');
+    assert.ok(analyticsUrls.some((u) => u.includes('/app_3m_specific/attempts')));
+
+    // 2. Stuck > 3m call reconciles cleanly instead of lingering 20 minutes
+    const snapHung = await db.collection('ai_screenings').doc('scr_hung_20m').get();
+    const reconciledHung = await syncScreeningWithSarvamIfNeeded(db, snapHung, false);
+    assert.equal(reconciledHung.call_status, 'failed');
+    assert.equal(reconciledHung.recording_status, 'not_applicable');
+    assert.ok(reconciledHung.failure_reason.includes('timed out'));
   } finally {
     global.fetch = prevFetch;
     for (const [k, v] of Object.entries(prevEnv)) {

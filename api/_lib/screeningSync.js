@@ -19,8 +19,22 @@ import {
   incrementUsageCounters,
 } from './screeningPolicy.js';
 
+export const ACTIVE_CALL_STATUSES = new Set([
+  'initiated',
+  'ringing',
+  'in_progress',
+  'queued',
+]);
+
+export function isActiveCallStatus(status) {
+  return ACTIVE_CALL_STATUSES.has(String(status || '').trim().toLowerCase());
+}
+
 export function mapSarvamStatus(rawStatus, durationSeconds = 0, finalVars = {}, rawPayload = {}) {
-  const s = String(rawStatus || '').trim().toLowerCase();
+  const s = String(rawStatus || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
   const consentDeclined =
     finalVars?.recording_consent_confirmed === false ||
     String(finalVars?.recording_consent_confirmed || '').toLowerCase() === 'false' ||
@@ -30,7 +44,7 @@ export function mapSarvamStatus(rawStatus, durationSeconds = 0, finalVars = {}, 
     return 'consent_declined';
   }
 
-  if (['connected', 'completed', 'answered', 'success'].includes(s)) {
+  if (['connected', 'completed', 'answered', 'success', 'finished'].includes(s)) {
     const disconnectReason = String(
       rawPayload?.disconnect_reason ||
         rawPayload?.completion_status ||
@@ -47,17 +61,60 @@ export function mapSarvamStatus(rawStatus, durationSeconds = 0, finalVars = {}, 
     return 'completed';
   }
 
-  if (['no_answer', 'no-answer', 'unanswered', 'ring_timeout', 'not_answered'].includes(s)) {
+  if (
+    [
+      'no_answer',
+      'unanswered',
+      'ring_timeout',
+      'not_answered',
+      'no_response',
+      'timeout',
+      'missed',
+    ].includes(s)
+  ) {
     return 'no_answer';
   }
-  if (['busy', 'user_busy', 'line_busy'].includes(s)) {
+  if (
+    [
+      'busy',
+      'user_busy',
+      'line_busy',
+      'callee_busy',
+      'subscriber_busy',
+      '486',
+    ].includes(s)
+  ) {
     return 'busy';
   }
-  if (['failed', 'error', 'rejected', 'invalid_number', 'cancelled', 'canceled'].includes(s)) {
+  if (
+    [
+      'failed',
+      'error',
+      'rejected',
+      'declined',
+      'call_rejected',
+      'user_rejected',
+      'invalid_number',
+      'unreachable',
+      'not_reachable',
+      'switched_off',
+      'network_error',
+      'cancelled',
+      'canceled',
+      'terminated',
+      'stopped',
+    ].includes(s)
+  ) {
     return 'failed';
   }
-  if (['in_progress', 'in-progress', 'ongoing', 'ringing', 'initiated', 'queued'].includes(s)) {
-    return s.replace('-', '_');
+  if (['dialing', 'calling', 'ringing'].includes(s)) {
+    return 'ringing';
+  }
+  if (['in_progress', 'ongoing', 'started'].includes(s)) {
+    return 'in_progress';
+  }
+  if (['initiated', 'queued'].includes(s)) {
+    return s;
   }
 
   if (durationSeconds > 0) {
@@ -100,11 +157,15 @@ export async function processCompletedOrUpdatedAttempt({
   const rawStatus =
     sarvamPayload?.status ||
     sarvamPayload?.connectivity_status ||
+    sarvamPayload?.call_status ||
+    sarvamPayload?.attempt_status ||
     sarvamPayload?.completion_status ||
+    sarvamPayload?.state ||
     screeningData.call_status;
 
   let callStatus = mapSarvamStatus(rawStatus, callDuration, finalVars, sarvamPayload);
   const connected = isConnectedCallStatus(callStatus);
+  const sarvamAppId = screeningData.sarvam_agent_id || null;
 
   // 1. Resolve transcript (prefer Analytics API when interaction_id is present; fallback to webhook turns)
   let rawTurns = Array.isArray(sarvamPayload?.interaction_transcript)
@@ -115,7 +176,7 @@ export async function processCompletedOrUpdatedAttempt({
 
   if (connected && interactionId) {
     try {
-      const apiTranscript = await fetchSarvamTranscript(interactionId);
+      const apiTranscript = await fetchSarvamTranscript(interactionId, { appId: sarvamAppId });
       if (apiTranscript.ready && Array.isArray(apiTranscript.data?.messages)) {
         rawTurns = apiTranscript.data.messages;
       } else if (apiTranscript.ready && Array.isArray(apiTranscript.data?.transcript)) {
@@ -203,12 +264,12 @@ export async function processCompletedOrUpdatedAttempt({
     // Respect authorized deletion
   } else {
     try {
-      let rec = await fetchSarvamRecording(interactionId);
+      let rec = await fetchSarvamRecording(interactionId, { appId: sarvamAppId });
 
       // Brief inline retry if Sarvam is still finalizing stitched WAV audio
       if (!rec.ready && allowShortRecordingWait) {
         await new Promise((resolve) => setTimeout(resolve, 2500));
-        rec = await fetchSarvamRecording(interactionId);
+        rec = await fetchSarvamRecording(interactionId, { appId: sarvamAppId });
       }
 
       if (rec.ready && rec.buffer) {
@@ -273,7 +334,14 @@ export async function processCompletedOrUpdatedAttempt({
       sarvamPayload?.end_datetime ||
       screeningData.call_ended_at ||
       new Date().toISOString(),
-    failure_reason: sarvamPayload?.failure_reason || screeningData.failure_reason || null,
+    failure_reason:
+      sarvamPayload?.failure_reason ||
+      sarvamPayload?.disconnect_reason ||
+      sarvamPayload?.error_message ||
+      sarvamPayload?.reason ||
+      screeningData.failure_reason ||
+      null,
+    needs_analytics_verify: Boolean(sarvamPayload?.needs_analytics_verify),
     detected_language: detectedLanguage,
     transcript_json: transcriptTurns,
     final_agent_variables: finalVars,
@@ -323,18 +391,33 @@ export async function processCompletedOrUpdatedAttempt({
   };
 }
 
-export async function syncScreeningWithSarvamIfNeeded(db, screeningDoc, forceSync = false) {
+export async function syncScreeningWithSarvamIfNeeded(
+  db,
+  screeningDoc,
+  forceSync = false,
+  options = {}
+) {
   const data = screeningDoc.data();
   if (!data) return null;
 
   const status = String(data.call_status || '').toLowerCase();
   const recStatus = String(data.recording_status || '').toLowerCase();
   const nowMs = Date.now();
+  const appId = data.sarvam_agent_id || null;
+  const elapsedMs = Math.max(0, nowMs - (data.created_at_ms || nowMs));
+  const lastTouchMs = data.updated_at_ms || data.created_at_ms || 0;
+  const isActive = ACTIVE_CALL_STATUSES.has(status);
+  const staleThresholdMs =
+    status === 'in_progress'
+      ? Math.max(180_000, Number(data.max_duration_seconds || 180) * 1000) + 180_000
+      : 180_000;
 
   const needsCallSync =
     forceSync ||
-    (['initiated', 'ringing', 'in_progress', 'queued'].includes(status) &&
-      nowMs - (data.updated_at_ms || data.created_at_ms || 0) >= 8_000);
+    (isActive && nowMs - lastTouchMs >= 2_500) ||
+    (Boolean(data.needs_analytics_verify) &&
+      elapsedMs < 30 * 60_000 &&
+      nowMs - lastTouchMs >= 3_000);
 
   const needsRecordingRetry =
     isConnectedCallStatus(status) &&
@@ -368,38 +451,114 @@ export async function syncScreeningWithSarvamIfNeeded(db, screeningDoc, forceSyn
     });
   }
 
+  const reconcileStaleCallIfNeeded = async () => {
+    if (!isActive || elapsedMs < staleThresholdMs) {
+      return { id: screeningDoc.id, ...data };
+    }
+    const timeoutStatus =
+      status === 'in_progress' ? 'disconnected' : status === 'ringing' ? 'no_answer' : 'failed';
+    const timeoutReason =
+      status === 'in_progress'
+        ? 'Call exceeded maximum duration window without final completion webhook.'
+        : 'Call timed out after 3 minutes without connecting or receiving final status.';
+
+    return await processCompletedOrUpdatedAttempt({
+      db,
+      screeningDocRef: screeningDoc.ref,
+      screeningData: data,
+      sarvamPayload: {
+        attempt_id: data.sarvam_attempt_id || null,
+        interaction_id: data.sarvam_interaction_id || null,
+        status: timeoutStatus,
+        duration: Number(data.call_duration || 0),
+        failure_reason: timeoutReason,
+        final_agent_variables: data.final_agent_variables || null,
+        needs_analytics_verify: false,
+      },
+      allowShortRecordingWait: false,
+    });
+  };
+
   // Case B: Poll Sarvam Analytics attempts/interactions if webhook hasn't arrived yet
   try {
     const createdMs = data.created_at_ms || nowMs - 3600_000;
     const startIso = new Date(createdMs - 120_000).toISOString();
     const endIso = new Date(nowMs + 120_000).toISOString();
 
-    const attemptsRes = await fetchSarvamAttempts({
-      startDatetime: startIso,
-      endDatetime: endIso,
-      page: 1,
-      pageSize: 50,
-    });
-    const items = Array.isArray(attemptsRes?.items)
-      ? attemptsRes.items
-      : Array.isArray(attemptsRes)
-        ? attemptsRes
-        : [];
-
-    const matchedAttempt = items.find(
-      (item) => item?.attempt_id && item.attempt_id === data.sarvam_attempt_id
-    );
-
-    if (!matchedAttempt) {
-      return { id: screeningDoc.id, ...data };
+    let items = null;
+    if (options.preloadedAttemptsByApp instanceof Map) {
+      items = options.preloadedAttemptsByApp.get(appId || '__default__') || null;
+    } else if (Array.isArray(options.preloadedAttempts)) {
+      items = options.preloadedAttempts;
     }
 
-    const attemptStatus = String(
-      matchedAttempt.connectivity_status || matchedAttempt.status || ''
-    ).toLowerCase();
+    if (!Array.isArray(items)) {
+      const attemptsRes = await fetchSarvamAttempts({
+        startDatetime: startIso,
+        endDatetime: endIso,
+        page: 1,
+        pageSize: 50,
+        appId,
+      });
+      items = Array.isArray(attemptsRes?.items)
+        ? attemptsRes.items
+        : Array.isArray(attemptsRes)
+          ? attemptsRes
+          : [];
+    }
 
-    if (!attemptStatus || ['initiated', 'ringing', 'in_progress', 'queued'].includes(attemptStatus)) {
-      return { id: screeningDoc.id, ...data };
+    const targetAttemptId = String(data.sarvam_attempt_id || '').trim().toLowerCase();
+    const matchedAttempt = targetAttemptId
+      ? items.find((item) => {
+          const itemId = String(
+            item?.attempt_id || item?.outbound_attempt_id || item?.id || ''
+          )
+            .trim()
+            .toLowerCase();
+          return itemId && itemId === targetAttemptId;
+        })
+      : null;
+
+    if (!matchedAttempt) {
+      return await reconcileStaleCallIfNeeded();
+    }
+
+    const rawAttemptStatus =
+      matchedAttempt.connectivity_status ||
+      matchedAttempt.call_status ||
+      matchedAttempt.attempt_status ||
+      matchedAttempt.status ||
+      matchedAttempt.state ||
+      '';
+
+    if (!rawAttemptStatus) {
+      return await reconcileStaleCallIfNeeded();
+    }
+
+    const mappedAttemptStatus = mapSarvamStatus(
+      rawAttemptStatus,
+      Number(matchedAttempt.duration ?? matchedAttempt.duration_in_seconds ?? 0),
+      matchedAttempt.agent_variables || data.final_agent_variables || {},
+      matchedAttempt
+    );
+
+    if (ACTIVE_CALL_STATUSES.has(mappedAttemptStatus)) {
+      const nextInteractionId = matchedAttempt.interaction_id || data.sarvam_interaction_id || null;
+      if (mappedAttemptStatus !== status || nextInteractionId !== (data.sarvam_interaction_id || null)) {
+        const livePatch = {
+          call_status: mappedAttemptStatus,
+          sarvam_interaction_id: nextInteractionId,
+          updated_at: getServerTimestamp(),
+          updated_at_ms: nowMs,
+        };
+        await screeningDoc.ref.set(livePatch, { merge: true }).catch(() => {});
+        return {
+          id: screeningDoc.id,
+          ...data,
+          ...livePatch,
+        };
+      }
+      return await reconcileStaleCallIfNeeded();
     }
 
     let matchedInteraction = null;
@@ -409,6 +568,7 @@ export async function syncScreeningWithSarvamIfNeeded(db, screeningDoc, forceSyn
           startDatetime: startIso,
           endDatetime: endIso,
           includeTranscript: true,
+          appId,
         });
         const interItems = Array.isArray(interRes?.items) ? interRes.items : [];
         matchedInteraction =
@@ -423,26 +583,32 @@ export async function syncScreeningWithSarvamIfNeeded(db, screeningDoc, forceSyn
       screeningDocRef: screeningDoc.ref,
       screeningData: data,
       sarvamPayload: {
-        attempt_id: matchedAttempt.attempt_id,
+        attempt_id: matchedAttempt.attempt_id || matchedAttempt.id || data.sarvam_attempt_id,
         interaction_id: matchedAttempt.interaction_id || null,
-        status: matchedAttempt.connectivity_status || matchedAttempt.status,
+        status: rawAttemptStatus,
         duration:
           matchedInteraction?.duration_in_seconds ??
           matchedAttempt.duration ??
           matchedAttempt.duration_in_seconds ??
           0,
-        failure_reason: matchedAttempt.failure_reason || null,
+        failure_reason:
+          matchedAttempt.failure_reason ||
+          matchedAttempt.disconnect_reason ||
+          matchedAttempt.error_message ||
+          matchedAttempt.reason ||
+          null,
         final_agent_variables:
           matchedInteraction?.final_agent_variables ||
           matchedInteraction?.agent_variables ||
           matchedAttempt?.agent_variables ||
           null,
         interaction_transcript: matchedInteraction?.transcript || null,
+        needs_analytics_verify: false,
       },
       allowShortRecordingWait: Boolean(forceSync),
     });
   } catch (err) {
     console.warn('[ScreeningSync] Analytics sync warning:', err?.message);
-    return { id: screeningDoc.id, ...data };
+    return await reconcileStaleCallIfNeeded();
   }
 }

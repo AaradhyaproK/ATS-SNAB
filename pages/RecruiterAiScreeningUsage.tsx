@@ -48,6 +48,7 @@ import {
   ScreeningPreviewResponse,
   startAiVoiceScreeningCall,
   submitAiScreeningReview,
+  syncAiScreening,
   updateAiScreeningSettings,
 } from '../services/aiScreeningService';
 import type {
@@ -59,6 +60,9 @@ import { useMessageBox } from '../components/MessageBox';
 import RescheduleScreeningDialog, {
   canRescheduleScreeningCall,
   formatScheduledCallDateTime,
+  formatShortCallAge,
+  getCallStatusBadgeInfo,
+  isPendingScreeningCall,
 } from '../components/aiscreening/RescheduleScreeningDialog';
 
 function formatMinutes(seconds = 0) {
@@ -187,6 +191,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const [rescheduleTarget, setRescheduleTarget] = useState<AiScreeningRecord | null>(null);
   const [dialingDue, setDialingDue] = useState<boolean>(false);
   const [dialingRowId, setDialingRowId] = useState<string>('');
+  const [syncingRowId, setSyncingRowId] = useState<string>('');
 
   const scheduledCalls = useMemo(
     () => (usage?.recentCalls || []).filter((c) => c.call_status === 'scheduled'),
@@ -198,9 +203,17 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     [scheduledCalls]
   );
 
-  const loadUsage = async () => {
-    setLoading(true);
-    setError('');
+  const pendingCallsCount = useMemo(
+    () => (usage?.recentCalls || []).filter((c) => isPendingScreeningCall(c)).length,
+    [usage?.recentCalls]
+  );
+
+  const loadUsage = async (options: { silent?: boolean } = {}) => {
+    const silent = Boolean(options?.silent);
+    if (!silent) {
+      setLoading(true);
+      setError('');
+    }
     try {
       const data = await getAiScreeningUsage();
       setUsage(data);
@@ -208,9 +221,13 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
         setCallMaxDuration(data.settings.default_max_duration_seconds);
       }
     } catch (err: any) {
-      setError(err?.message || 'Unable to load AI Voice Screening usage metrics.');
+      if (!silent) {
+        setError(err?.message || 'Unable to load AI Voice Screening usage metrics.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   };
 
@@ -237,6 +254,15 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   useEffect(() => {
     loadUsage();
   }, []);
+
+  // Auto-poll every 3 seconds whenever any recent call is in-flight or awaiting analytics/recording sync
+  useEffect(() => {
+    if (pendingCallsCount === 0) return;
+    const timer = window.setInterval(() => {
+      loadUsage({ silent: true });
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [pendingCallsCount]);
 
   useEffect(() => {
     return () => {
@@ -456,6 +482,37 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
       messageBox.showError(err?.message || 'Failed to dial scheduled call.');
     } finally {
       setDialingRowId('');
+    }
+  };
+
+  const handleSyncRow = async (
+    e: React.MouseEvent,
+    call: AiScreeningRecord
+  ) => {
+    e.stopPropagation();
+    if (syncingRowId) return;
+    setSyncingRowId(call.id);
+    try {
+      const res = await syncAiScreening(call.id);
+      if (res?.screening) {
+        setUsage((prev) =>
+          prev
+            ? {
+                ...prev,
+                recentCalls: prev.recentCalls.map((item) =>
+                  item.id === call.id ? res.screening : item
+                ),
+              }
+            : prev
+        );
+        messageBox.showSuccess(
+          `${call.candidate_name}: status is "${res.screening.call_status.replace(/_/g, ' ')}".`
+        );
+      }
+    } catch (err: any) {
+      messageBox.showError(err?.message || 'Failed to sync call status.');
+    } finally {
+      setSyncingRowId('');
     }
   };
 
@@ -986,7 +1043,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={loadUsage}
+                onClick={() => loadUsage()}
                 disabled={loading}
                 className="inline-flex items-center gap-2 h-9 px-4 rounded-xl bg-[#111215] text-white text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
               >
@@ -1215,7 +1272,15 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
             {/* Recent Calls Table */}
             <div className="rounded-2xl border border-[#E4E7DC] bg-white overflow-hidden shadow-2xs">
               <div className="px-5 py-4 border-b border-[#E4E7DC] flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-bold text-[#111215]">Recent Outbound AI Screening Calls</h2>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h2 className="text-sm font-bold text-[#111215]">Recent Outbound AI Screening Calls</h2>
+                  {pendingCallsCount > 0 && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900 text-[10px] font-extrabold">
+                      <span className="size-1.5 rounded-full bg-sky-600 animate-ping" />
+                      <span>Live Syncing {pendingCallsCount} active</span>
+                    </span>
+                  )}
+                </div>
                 <span className="text-xs text-[#575A51] font-medium">
                   Showing {filteredAndSortedCalls.length} of {usage.recentCalls.length} records
                 </span>
@@ -1497,20 +1562,46 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                             <td className="px-4 py-3 font-medium">{call.job_title}</td>
                             <td className="px-4 py-3">{displayCallLanguage(call)}</td>
                             <td className="px-4 py-3">
-                              <div className="capitalize font-semibold">{call.call_status.replace(/_/g, ' ')}</div>
-                              {call.call_status === 'scheduled' && (call.scheduled_for || call.scheduled_for_ms) && (
-                                <div className="text-[10px] font-mono text-amber-800 mt-0.5">
-                                  {formatScheduledCallDateTime(call.scheduled_for || call.scheduled_for_ms)}
-                                  {Number(call.scheduled_for_ms || 0) <= Date.now() && (
-                                    <span className="ml-1 font-bold text-rose-700">(Due)</span>
-                                  )}
-                                </div>
-                              )}
-                              {call.call_status !== 'scheduled' && call.rescheduled_to_id && (
-                                <div className="text-[10px] font-semibold text-emerald-700 mt-0.5">
-                                  Rescheduled
-                                </div>
-                              )}
+                              {(() => {
+                                const badge = getCallStatusBadgeInfo(call.call_status);
+                                const ageLabel = formatShortCallAge(
+                                  call.updated_at_ms || call.call_ended_at || call.created_at_ms
+                                );
+                                return (
+                                  <div className="space-y-1">
+                                    <span
+                                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${badge.classes}`}
+                                    >
+                                      {badge.isLive && (
+                                        <span className="size-1.5 rounded-full bg-current animate-pulse" />
+                                      )}
+                                      <span>{badge.label}</span>
+                                    </span>
+                                    {call.call_status === 'scheduled' && (call.scheduled_for || call.scheduled_for_ms) ? (
+                                      <div className="text-[10px] font-mono text-amber-800">
+                                        {formatScheduledCallDateTime(call.scheduled_for || call.scheduled_for_ms)}
+                                        {Number(call.scheduled_for_ms || 0) <= Date.now() && (
+                                          <span className="ml-1 font-bold text-rose-700">(Due)</span>
+                                        )}
+                                      </div>
+                                    ) : call.failure_reason ? (
+                                      <div
+                                        title={call.failure_reason}
+                                        className="text-[10px] text-[#575A51] max-w-[175px] truncate"
+                                      >
+                                        {call.failure_reason}
+                                      </div>
+                                    ) : ageLabel ? (
+                                      <div className="text-[10px] font-mono text-[#73766C]">{ageLabel}</div>
+                                    ) : null}
+                                    {call.call_status !== 'scheduled' && call.rescheduled_to_id && (
+                                      <div className="text-[10px] font-semibold text-emerald-700">
+                                        Rescheduled
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="px-4 py-3">
                               {evaluated && sc ? (
@@ -1589,6 +1680,19 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                             </td>
                             <td className="px-4 py-3 text-right">
                               <div className="inline-flex items-center justify-end gap-1">
+                                {isPendingScreeningCall(call) && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleSyncRow(e, call)}
+                                    disabled={syncingRowId === call.id}
+                                    title="Sync latest call status immediately"
+                                    aria-label={`Sync call status for ${call.candidate_name}`}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                  >
+                                    <RefreshCw size={10} className={syncingRowId === call.id ? 'animate-spin' : ''} />
+                                    <span>{syncingRowId === call.id ? 'Syncing' : 'Sync'}</span>
+                                  </button>
+                                )}
                                 {call.call_status === 'scheduled' ? (
                                   <>
                                     <button

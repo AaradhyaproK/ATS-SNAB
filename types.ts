@@ -514,6 +514,7 @@ export interface AiScreeningRecord {
   call_started_at?: string | null;
   call_ended_at?: string | null;
   failure_reason?: string | null;
+  needs_analytics_verify?: boolean;
   transcript_json: AiScreeningTranscriptTurn[];
   extracted_answers_json: AiScreeningExtractedAnswers | null;
   screening_summary: string;

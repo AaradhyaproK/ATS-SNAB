@@ -482,8 +482,9 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
   useEffect(() => {
     if (isSharedView || !screening) return;
     const isPending =
-      ['initiated', 'ringing', 'in_progress'].includes(screening.call_status) ||
-      screening.recording_status === 'processing';
+      ['initiated', 'ringing', 'in_progress', 'queued'].includes(screening.call_status) ||
+      screening.recording_status === 'processing' ||
+      Boolean(screening.needs_analytics_verify);
     if (!isPending) return;
 
     const timer = window.setInterval(async () => {
@@ -493,9 +494,15 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
       } catch {
         // Ignore transient poll errors
       }
-    }, 5000);
+    }, 3000);
     return () => window.clearInterval(timer);
-  }, [screening?.id, screening?.call_status, screening?.recording_status]);
+  }, [
+    isSharedView,
+    screening?.id,
+    screening?.call_status,
+    screening?.recording_status,
+    screening?.needs_analytics_verify,
+  ]);
 
   // Load private S3 WAV audio when available
   useEffect(() => {
@@ -1011,6 +1018,9 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
                   </span>
                 </div>
                 <p className="text-[#575A51] dark:text-amber-100/80">
+                  {screening.failure_reason
+                    ? `${screening.failure_reason} · `
+                    : ''}
                   Unanswered calls bypass the 15-minute cooldown so you can immediately schedule a callback slot or redial the candidate.
                 </p>
               </div>

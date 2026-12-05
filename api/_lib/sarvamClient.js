@@ -315,9 +315,10 @@ export function verifySarvamWebhookSignature({
   };
 }
 
-async function fetchAnalyticsEndpoint(pathSegments, { expectBinary = false } = {}) {
+async function fetchAnalyticsEndpoint(pathSegments, { expectBinary = false, appId = null } = {}) {
   const cfg = assertSarvamConfigured();
-  const baseUrl = `${SARVAM_APPS_BASE}/analytics/v1/${encodeURIComponent(cfg.orgId)}/${encodeURIComponent(cfg.workspaceId)}/${encodeURIComponent(cfg.appId)}`;
+  const targetAppId = String(appId || cfg.appId || '').trim() || cfg.appId;
+  const baseUrl = `${SARVAM_APPS_BASE}/analytics/v1/${encodeURIComponent(cfg.orgId)}/${encodeURIComponent(cfg.workspaceId)}/${encodeURIComponent(targetAppId)}`;
 
   const targetUrl = `${baseUrl}/${pathSegments}`;
   const res = await fetch(targetUrl, {
@@ -366,14 +367,14 @@ function buildInteractionPathVariants(resource, interactionId) {
   return rawPath === encodedPath ? [rawPath] : [rawPath, encodedPath];
 }
 
-export async function fetchSarvamAttempts({ startDatetime, endDatetime, page = 1, pageSize = 50 }) {
+export async function fetchSarvamAttempts({ startDatetime, endDatetime, page = 1, pageSize = 50, appId = null }) {
   const params = new URLSearchParams();
   if (startDatetime) params.set('start_datetime', startDatetime);
   if (endDatetime) params.set('end_datetime', endDatetime);
   if (page) params.set('page', String(page));
   if (pageSize) params.set('page_size', String(pageSize));
   const qs = params.toString();
-  const result = await fetchAnalyticsEndpoint(`attempts${qs ? `?${qs}` : ''}`);
+  const result = await fetchAnalyticsEndpoint(`attempts${qs ? `?${qs}` : ''}`, { appId });
   if (!result.ok) {
     const err = new Error(`Sarvam attempts API error (${result.status}): ${result.errorText}`);
     err.statusCode = result.status;
@@ -382,14 +383,14 @@ export async function fetchSarvamAttempts({ startDatetime, endDatetime, page = 1
   return result.data;
 }
 
-export async function fetchSarvamInteractions({ startDatetime, endDatetime, includeTranscript = true, filterConditions }) {
+export async function fetchSarvamInteractions({ startDatetime, endDatetime, includeTranscript = true, filterConditions, appId = null }) {
   const params = new URLSearchParams();
   if (startDatetime) params.set('start_datetime', startDatetime);
   if (endDatetime) params.set('end_datetime', endDatetime);
   if (includeTranscript) params.set('include_transcript', 'true');
   if (filterConditions) params.set('filter_conditions', JSON.stringify(filterConditions));
   const qs = params.toString();
-  const result = await fetchAnalyticsEndpoint(`interactions${qs ? `?${qs}` : ''}`);
+  const result = await fetchAnalyticsEndpoint(`interactions${qs ? `?${qs}` : ''}`, { appId });
   if (!result.ok) {
     const err = new Error(`Sarvam interactions API error (${result.status}): ${result.errorText}`);
     err.statusCode = result.status;
@@ -398,11 +399,11 @@ export async function fetchSarvamInteractions({ startDatetime, endDatetime, incl
   return result.data;
 }
 
-export async function fetchSarvamTranscript(interactionId) {
+export async function fetchSarvamTranscript(interactionId, { appId = null } = {}) {
   const variants = buildInteractionPathVariants('transcripts', interactionId);
   let lastResult = null;
   for (const pathSegment of variants) {
-    const res = await fetchAnalyticsEndpoint(pathSegment);
+    const res = await fetchAnalyticsEndpoint(pathSegment, { appId });
     lastResult = res;
     if (res.ok) {
       return {
@@ -425,12 +426,12 @@ export async function fetchSarvamTranscript(interactionId) {
   throw err;
 }
 
-export async function fetchSarvamRecording(interactionId) {
+export async function fetchSarvamRecording(interactionId, { appId = null } = {}) {
   const variants = buildInteractionPathVariants('recordings', interactionId);
   let lastResult = null;
 
   for (const pathSegment of variants) {
-    const res = await fetchAnalyticsEndpoint(pathSegment, { expectBinary: true });
+    const res = await fetchAnalyticsEndpoint(pathSegment, { expectBinary: true, appId });
     lastResult = res;
     if (res.ok && res.buffer && res.buffer.length > 44) {
       return {

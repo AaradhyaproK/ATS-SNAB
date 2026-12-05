@@ -31,11 +31,15 @@ import {
   recordDocumentedAiConsent,
   ScreeningPreviewResponse,
   startAiVoiceScreeningCall,
+  syncAiScreening,
 } from '../../services/aiScreeningService';
 import { useMessageBox } from '../MessageBox';
 import RescheduleScreeningDialog, {
   canRescheduleScreeningCall,
   formatScheduledCallDateTime,
+  formatShortCallAge,
+  getCallStatusBadgeInfo,
+  isPendingScreeningCall,
 } from './RescheduleScreeningDialog';
 
 export interface AiScreeningCandidateSummary {
@@ -67,57 +71,6 @@ interface CandidateAiVoiceScreeningSectionProps {
   onScreeningsUpdated?: (screenings: AiScreeningRecord[]) => void;
   onOpenResultsTab?: (screeningId?: string) => void;
 }
-
-const STATUS_BADGE_MAP: Record<string, { label: string; classes: string }> = {
-  initiated: {
-    label: 'Initiated',
-    classes: 'bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30',
-  },
-  ringing: {
-    label: 'Ringing',
-    classes: 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-500/30',
-  },
-  in_progress: {
-    label: 'Call In Progress',
-    classes: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
-  },
-  completed: {
-    label: 'Completed',
-    classes: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
-  },
-  connected: {
-    label: 'Connected',
-    classes: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
-  },
-  disconnected: {
-    label: 'Disconnected Mid-Call',
-    classes: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
-  },
-  consent_declined: {
-    label: 'Consent Declined',
-    classes: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
-  },
-  no_answer: {
-    label: 'No Answer',
-    classes: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30',
-  },
-  busy: {
-    label: 'Line Busy',
-    classes: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30',
-  },
-  scheduled: {
-    label: 'Scheduled Retry',
-    classes: 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border-sky-500/30',
-  },
-  cancelled: {
-    label: 'Cancelled',
-    classes: 'bg-slate-500/10 text-slate-600 dark:text-slate-300 border-slate-500/30',
-  },
-  failed: {
-    label: 'Failed',
-    classes: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
-  },
-};
 
 function formatDuration(seconds?: number | null) {
   const s = Math.max(0, Math.round(Number(seconds) || 0));
@@ -167,6 +120,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
   const [consentNote, setConsentNote] = useState<string>('');
   const [savingConsent, setSavingConsent] = useState<boolean>(false);
   const [rescheduleTarget, setRescheduleTarget] = useState<AiScreeningRecord | null>(null);
+  const [syncingAttemptId, setSyncingAttemptId] = useState<string>('');
   const [localConsentGranted, setLocalConsentGranted] = useState<boolean>(
     candidate.aiCallConsentStatus === 'granted'
   );
@@ -189,9 +143,9 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
     return availableJobs.find((j) => j.id === selectedJobId) || null;
   }, [job, availableJobs, selectedJobId]);
 
-  const loadScreenings = useCallback(async () => {
+  const loadScreenings = useCallback(async (silent = false) => {
     if (!candidate.id) return;
-    setLoadingHistory(true);
+    if (!silent) setLoadingHistory(true);
     try {
       const res = await listCandidateAiScreenings(candidate.id, {
         email: candidate.email,
@@ -202,7 +156,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
     } catch (err) {
       console.warn('[AI Voice Screening] Failed to load history:', err);
     } finally {
-      setLoadingHistory(false);
+      if (!silent) setLoadingHistory(false);
     }
   }, [candidate.id, candidate.email, activeJob?.id, onScreeningsUpdated]);
 
@@ -210,18 +164,14 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
     loadScreenings();
   }, [loadScreenings]);
 
-  // Live poll whenever a call is active or recording is still processing
+  // Live poll every 3s whenever a call is active or recording is still processing
   useEffect(() => {
-    const hasPending = screenings.some(
-      (s) =>
-        ['initiated', 'ringing', 'in_progress'].includes(s.call_status) ||
-        s.recording_status === 'processing'
-    );
+    const hasPending = screenings.some((s) => isPendingScreeningCall(s));
     if (!hasPending) return;
 
     const timer = window.setInterval(() => {
-      loadScreenings();
-    }, 5000);
+      loadScreenings(true);
+    }, 3000);
 
     return () => window.clearInterval(timer);
   }, [screenings, loadScreenings]);
@@ -604,7 +554,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
           </span>
           <button
             type="button"
-            onClick={loadScreenings}
+            onClick={() => loadScreenings()}
             disabled={loadingHistory}
             className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
           >
@@ -620,28 +570,36 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
         ) : (
           <div className="space-y-1.5">
             {screenings.slice(0, 4).map((item) => {
-              const st = STATUS_BADGE_MAP[item.call_status] || {
-                label: item.call_status,
-                classes: 'bg-gray-500/10 text-gray-600 border-gray-500/20',
-              };
+              const st = getCallStatusBadgeInfo(item.call_status);
+              const ageLabel = formatShortCallAge(item.updated_at_ms || item.created_at_ms);
               return (
                 <div
                   key={item.id}
                   className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg border border-gray-100 dark:border-white/[0.06] bg-gray-50/70 dark:bg-white/[0.02] text-xs"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${st.classes}`}>
-                      {st.label}
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${st.classes}`}>
+                      {st.isLive && <span className="size-1.5 rounded-full bg-current animate-pulse" />}
+                      <span>{st.label}</span>
                     </span>
                     <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
                       {item.job_title}
                     </span>
                     <span className="text-[11px] text-gray-500 font-mono">
                       • {item.detected_language || item.language} • {formatDuration(item.call_duration)}
+                      {ageLabel ? ` • ${ageLabel}` : ''}
                       {item.call_status === 'scheduled' && (item.scheduled_for || item.scheduled_for_ms)
                         ? ` • Scheduled: ${formatScheduledCallDateTime(item.scheduled_for || item.scheduled_for_ms)}`
                         : ''}
                     </span>
+                    {item.failure_reason && (
+                      <span
+                        title={item.failure_reason}
+                        className="text-[10px] text-amber-700 dark:text-amber-300 truncate max-w-[200px]"
+                      >
+                        ({item.failure_reason})
+                      </span>
+                    )}
                     {item.call_status !== 'scheduled' && item.rescheduled_to_id && (
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
                         Rescheduled
@@ -650,6 +608,25 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {isPendingScreeningCall(item) && (
+                      <button
+                        type="button"
+                        disabled={syncingAttemptId === item.id}
+                        onClick={async () => {
+                          setSyncingAttemptId(item.id);
+                          try {
+                            await syncAiScreening(item.id);
+                            await loadScreenings(true);
+                          } finally {
+                            setSyncingAttemptId('');
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md border border-sky-500/40 bg-sky-500/10 text-sky-800 dark:text-sky-300 hover:bg-sky-500/20 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw size={10} className={syncingAttemptId === item.id ? 'animate-spin' : ''} />
+                        <span>{syncingAttemptId === item.id ? 'Syncing' : 'Sync'}</span>
+                      </button>
+                    )}
                     {canRescheduleScreeningCall(item) && (
                       <button
                         type="button"

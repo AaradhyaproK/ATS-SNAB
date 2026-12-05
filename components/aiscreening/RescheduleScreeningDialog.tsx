@@ -27,9 +27,135 @@ export const RESCHEDULABLE_CALL_STATUSES = new Set([
   'cancelled',
 ]);
 
+export const ACTIVE_SCREENING_CALL_STATUSES = new Set([
+  'initiated',
+  'ringing',
+  'in_progress',
+  'queued',
+]);
+
 export function canRescheduleScreeningCall(call?: AiScreeningRecord | null): boolean {
   if (!call?.call_status) return false;
   return RESCHEDULABLE_CALL_STATUSES.has(call.call_status);
+}
+
+export function isPendingScreeningCall(call?: AiScreeningRecord | null): boolean {
+  if (!call) return false;
+  return (
+    ACTIVE_SCREENING_CALL_STATUSES.has(String(call.call_status || '').toLowerCase()) ||
+    call.recording_status === 'processing' ||
+    Boolean(call.needs_analytics_verify)
+  );
+}
+
+export function formatShortCallAge(msOrIso?: number | string | null): string {
+  if (!msOrIso) return '';
+  const ts = typeof msOrIso === 'number' ? msOrIso : Date.parse(String(msOrIso));
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 10) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
+}
+
+export function getCallStatusBadgeInfo(status?: string): {
+  label: string;
+  classes: string;
+  isLive: boolean;
+} {
+  const s = String(status || '').toLowerCase();
+  switch (s) {
+    case 'completed':
+      return {
+        label: 'Completed',
+        classes:
+          'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
+        isLive: false,
+      };
+    case 'connected':
+      return {
+        label: 'Connected',
+        classes:
+          'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
+        isLive: false,
+      };
+    case 'in_progress':
+      return {
+        label: 'In Progress',
+        classes:
+          'bg-sky-50 text-sky-800 border-sky-200 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
+        isLive: true,
+      };
+    case 'ringing':
+      return {
+        label: 'Ringing',
+        classes:
+          'bg-indigo-50 text-indigo-800 border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30',
+        isLive: true,
+      };
+    case 'initiated':
+    case 'queued':
+      return {
+        label: s === 'queued' ? 'Queued' : 'Initiated',
+        classes:
+          'bg-blue-50 text-blue-800 border-blue-200 dark:bg-blue-500/15 dark:text-blue-300 dark:border-blue-500/30',
+        isLive: true,
+      };
+    case 'busy':
+      return {
+        label: 'Line Busy',
+        classes:
+          'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
+        isLive: false,
+      };
+    case 'no_answer':
+      return {
+        label: 'No Answer',
+        classes:
+          'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
+        isLive: false,
+      };
+    case 'disconnected':
+      return {
+        label: 'Disconnected',
+        classes:
+          'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30',
+        isLive: false,
+      };
+    case 'scheduled':
+      return {
+        label: 'Scheduled Retry',
+        classes:
+          'bg-sky-50 text-sky-900 border-sky-300 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
+        isLive: false,
+      };
+    case 'cancelled':
+      return {
+        label: 'Cancelled',
+        classes:
+          'bg-slate-100 text-slate-700 border-slate-300 dark:bg-white/10 dark:text-gray-300 dark:border-white/20',
+        isLive: false,
+      };
+    case 'consent_declined':
+      return {
+        label: 'Consent Declined',
+        classes:
+          'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30',
+        isLive: false,
+      };
+    default:
+      return {
+        label: 'Failed',
+        classes:
+          'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:border-rose-500/30',
+        isLive: false,
+      };
+  }
 }
 
 export function formatScheduledCallDateTime(isoOrMs?: string | number | null): string {
