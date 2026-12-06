@@ -83,12 +83,16 @@ function formatCallDuration(seconds = 0) {
 }
 
 function displayCallLanguage(call: AiScreeningRecord) {
-  const det = String(call.detected_language || '').trim();
-  if (det && det.toLowerCase() !== 'unknown' && det.toLowerCase() !== 'auto') return det;
-  const extLang = String(call.extracted_answers_json?.preferred_language || '').trim();
-  if (extLang && extLang.toLowerCase() !== 'auto') return extLang;
-  if (call.language === 'Auto') return 'Multilingual (Auto)';
-  return call.language || 'English';
+  const isUseful = (val?: string | null) => {
+    const s = String(val || '').trim();
+    return Boolean(s && s.toLowerCase() !== 'unknown' && s.toLowerCase() !== 'auto');
+  };
+  if (isUseful(call.detected_language)) return String(call.detected_language).trim();
+  if (isUseful(call.extracted_answers_json?.preferred_language)) {
+    return String(call.extracted_answers_json?.preferred_language).trim();
+  }
+  if (isUseful(call.language)) return String(call.language).trim();
+  return 'Multilingual (Auto)';
 }
 
 type SortOption =
@@ -123,6 +127,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const { user, userProfile } = useAuth();
   const messageBox = useMessageBox();
   const searchInputId = useId();
+  const recentCallsHeadingId = useId();
   const statusFilterId = useId();
   const scoreFilterId = useId();
   const decisionFilterId = useId();
@@ -1376,7 +1381,9 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
             <div className="rounded-2xl border border-[#E4E7DC] bg-white overflow-hidden shadow-2xs">
               <div className="px-5 py-4 border-b border-[#E4E7DC] flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <h2 className="text-sm font-bold text-[#111215]">Recent Outbound AI Screening Calls</h2>
+                  <h2 id={recentCallsHeadingId} className="text-sm font-bold text-[#111215]">
+                    Recent Outbound AI Screening Calls
+                  </h2>
                   {pendingCallsCount > 0 && (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900 text-[10px] font-extrabold">
                       <span className="size-1.5 rounded-full bg-sky-600 animate-ping" />
@@ -1384,14 +1391,26 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                     </span>
                   )}
                 </div>
-                <span className="text-xs text-[#575A51] font-medium">
-                  Showing {filteredAndSortedCalls.length} of {usage.recentCalls.length} records
-                </span>
+                <div className="flex items-center gap-2.5">
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={handleResetFilters}
+                      className="h-7 px-2.5 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] hover:bg-[#F0F2EB] text-[11px] font-bold text-[#111215] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <X size={12} />
+                      <span>Clear Filters</span>
+                    </button>
+                  )}
+                  <span className="text-xs text-[#575A51] font-medium whitespace-nowrap">
+                    Showing {filteredAndSortedCalls.length} of {usage.recentCalls.length} records
+                  </span>
+                </div>
               </div>
 
               {/* Search, Filter & Sort Toolbar */}
-              <div className="px-5 py-3.5 bg-[#F8F9F5] border-b border-[#E4E7DC] flex flex-wrap items-end gap-3">
-                <div className="flex-1 min-w-[210px]">
+              <div className="px-5 py-3.5 bg-[#F8F9F5] border-b border-[#E4E7DC] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+                <div className="sm:col-span-2 lg:col-span-4">
                   <label
                     htmlFor={searchInputId}
                     className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
@@ -1414,7 +1433,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="min-w-[140px]">
+                <div className="lg:col-span-2">
                   <label
                     htmlFor={statusFilterId}
                     className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
@@ -1441,7 +1460,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   </select>
                 </div>
 
-                <div className="min-w-[145px]">
+                <div className="lg:col-span-2">
                   <label
                     htmlFor={scoreFilterId}
                     className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
@@ -1462,7 +1481,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   </select>
                 </div>
 
-                <div className="min-w-[145px]">
+                <div className="lg:col-span-2">
                   <label
                     htmlFor={decisionFilterId}
                     className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
@@ -1484,7 +1503,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   </select>
                 </div>
 
-                <div className="min-w-[160px]">
+                <div className="lg:col-span-2">
                   <label
                     htmlFor={sortSelectId}
                     className="block text-[10px] font-bold uppercase tracking-wider text-[#575A51] mb-1"
@@ -1507,17 +1526,6 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                     <option value="name_asc">Candidate Name (A–Z)</option>
                   </select>
                 </div>
-
-                {hasActiveFilters && (
-                  <button
-                    type="button"
-                    onClick={handleResetFilters}
-                    className="h-9 px-3 rounded-xl border border-[#E4E7DC] bg-white hover:bg-[#F0F2EB] text-xs font-bold text-[#111215] inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <X size={13} />
-                    <span>Reset</span>
-                  </button>
-                )}
               </div>
 
               <audio
@@ -1616,292 +1624,504 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                 </div>
               )}
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead>
-                    <tr className="bg-[#F8F9F5] border-b border-[#E4E7DC] text-[10px] font-bold uppercase text-[#575A51]">
-                      <th className="px-4 py-3">Candidate</th>
-                      <th className="px-4 py-3">Job</th>
-                      <th className="px-4 py-3">Language</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3">Score (/10)</th>
-                      <th className="px-4 py-3">Duration</th>
-                      <th className="px-4 py-3">Recording</th>
-                      <th className="px-4 py-3">Decision</th>
-                      <th className="px-4 py-3 text-right">Est. Cost</th>
-                      <th className="px-4 py-3 text-right">AI Report & Share</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E7DC]">
-                    {filteredAndSortedCalls.length === 0 ? (
-                      <tr>
-                        <td colSpan={10} className="px-4 py-8 text-center text-[#575A51]">
-                          {usage.recentCalls.length === 0
-                            ? 'No outbound AI screening calls recorded yet.'
-                            : (
-                              <span className="inline-flex items-center gap-2">
-                                <Filter size={13} />
-                                <span>No calls match your current search or filter criteria.</span>
-                              </span>
-                            )}
-                        </td>
-                      </tr>
-                    ) : (
-                      filteredAndSortedCalls.map((call) => {
-                        const sc = call.scorecard_json;
-                        const evaluated = Boolean(
-                          sc && sc.score_band !== 'Not Evaluated' && sc.scorer !== 'not_evaluated'
-                        );
-                        const isCopied = copiedCallId === call.id;
-                        return (
-                          <tr
-                            key={call.id}
-                            onClick={() => navigate(`/recruiter/ai-screening/${call.id}`)}
-                            className="hover:bg-[#F8F9F5] cursor-pointer transition-colors"
-                          >
-                            <td className="px-4 py-3">
-                              <div className="font-bold text-[#111215]">{call.candidate_name}</div>
-                              <div className="text-[11px] font-mono text-[#575A51]">{call.candidate_phone}</div>
-                            </td>
-                            <td className="px-4 py-3 font-medium">{call.job_title}</td>
-                            <td className="px-4 py-3">{displayCallLanguage(call)}</td>
-                            <td className="px-4 py-3">
-                              {(() => {
-                                const badge = getCallStatusBadgeInfo(call.call_status);
-                                const ageLabel = formatShortCallAge(
-                                  call.updated_at_ms || call.call_ended_at || call.created_at_ms
-                                );
-                                const cleanReason = cleanFailureReasonLabel(call.failure_reason);
-                                return (
-                                  <div className="space-y-1">
-                                    <span
-                                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${badge.classes}`}
-                                    >
-                                      {badge.isLive && (
-                                        <span className="size-1.5 rounded-full bg-current animate-pulse" />
-                                      )}
-                                      <span>{badge.label}</span>
-                                    </span>
-                                    {(call.callback_requested || call.callback_time_text) &&
-                                      call.call_status !== 'scheduled' && (
-                                        <div
-                                          title={call.callback_time_text || ''}
-                                          className="text-[10px] font-bold text-violet-900 bg-violet-50 border border-violet-200 rounded px-1.5 py-0.5 max-w-[195px] truncate"
-                                        >
-                                          {call.callback_suggested_ms
-                                            ? `Suggested: ${formatScheduledCallDateTime(call.callback_suggested_ms)}`
-                                            : `Callback: ${call.callback_time_text}`}
-                                        </div>
-                                      )}
-                                    {call.call_status === 'scheduled' && (call.scheduled_for || call.scheduled_for_ms) ? (
-                                      <div className="text-[10px] font-mono text-amber-800">
-                                        {formatScheduledCallDateTime(call.scheduled_for || call.scheduled_for_ms)}
-                                        {Number(call.scheduled_for_ms || 0) <= Date.now() && (
-                                          <span className="ml-1 font-bold text-rose-700">(Due)</span>
-                                        )}
-                                      </div>
-                                    ) : cleanReason ? (
-                                      <div
-                                        title={cleanReason}
-                                        className="text-[10px] text-[#575A51] max-w-[175px] truncate"
-                                      >
-                                        {cleanReason}
-                                      </div>
-                                    ) : ageLabel ? (
-                                      <div className="text-[10px] font-mono text-[#73766C]">{ageLabel}</div>
-                                    ) : null}
-                                    {call.call_status !== 'scheduled' && call.rescheduled_to_id && (
-                                      <div className="text-[10px] font-semibold text-emerald-700">
-                                        Rescheduled
-                                      </div>
-                                    )}
-                                  </div>
-                                );
-                              })()}
-                            </td>
-                            <td className="px-4 py-3">
-                              {evaluated && sc ? (
-                                <span
-                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-extrabold border ${
-                                    sc.overall_score >= 7.5
-                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                      : sc.overall_score >= 5.5
-                                        ? 'bg-[#D4F82C]/45 text-[#111215] border-[#a8ca12]'
-                                        : 'bg-amber-50 text-amber-800 border-amber-200'
-                                  }`}
-                                >
-                                  <Award size={11} />
-                                  <span>{sc.overall_score.toFixed(1)}/10</span>
-                                </span>
-                              ) : (
-                                <span className="text-[11px] text-[#575A51]">—</span>
-                              )}
-                            </td>
-                            <td className="px-4 py-3 font-mono">{formatCallDuration(call.call_duration)}</td>
-                            <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                              {call.recording_status === 'available' ? (
-                                <button
-                                  type="button"
-                                  onClick={(e) => handleToggleInlineAudio(e, call)}
-                                  disabled={audioLoadingId === call.id}
-                                  aria-label={
-                                    playingCall?.id === call.id && isPlaying
-                                      ? `Pause recording for ${call.candidate_name}`
-                                      : `Play recording for ${call.candidate_name}`
-                                  }
-                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold leading-tight cursor-pointer transition-colors disabled:opacity-50 ${
-                                    playingCall?.id === call.id && isPlaying
-                                      ? 'bg-[#111215] text-[#D4F82C] border-[#111215]'
-                                      : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                                  }`}
-                                >
-                                  {audioLoadingId === call.id ? (
-                                    <Loader2 size={10} className="animate-spin" />
-                                  ) : playingCall?.id === call.id && isPlaying ? (
-                                    <Pause size={10} />
-                                  ) : (
-                                    <Play size={10} className="ml-0.5" />
-                                  )}
-                                  <span>
-                                    {audioLoadingId === call.id
-                                      ? 'Loading'
-                                      : playingCall?.id === call.id && isPlaying
-                                        ? `Pause (${formatCallDuration(currentTime)})`
-                                        : 'Play'}
-                                  </span>
-                                </button>
-                              ) : (
-                                <span className="text-[11px] text-[#575A51]">
-                                  {call.recording_status || 'pending'}
-                                </span>
-                              )}
-                            </td>
-                            <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
-                              <select
-                                aria-label={`Recruiter decision for ${call.candidate_name}`}
-                                value={call.recruiter_decision || ''}
-                                disabled={savingDecisionId === call.id}
-                                onChange={(e) => handleDecisionChange(call, e.target.value)}
-                                className="h-7 px-1.5 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] text-[10px] font-bold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer disabled:opacity-50"
+              {(() => {
+                const renderStatusBlock = (call: AiScreeningRecord) => {
+                  const badge = getCallStatusBadgeInfo(call.call_status);
+                  const ageLabel = formatShortCallAge(
+                    call.updated_at_ms || call.call_ended_at || call.created_at_ms
+                  );
+                  const cleanReason = cleanFailureReasonLabel(call.failure_reason);
+                  const hasCallback =
+                    (call.callback_requested || Boolean(call.callback_time_text)) &&
+                    call.call_status !== 'scheduled';
+
+                  return (
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold border whitespace-nowrap ${badge.classes}`}
+                        >
+                          {badge.isLive && (
+                            <span className="size-1.5 rounded-full bg-current animate-pulse" />
+                          )}
+                          <span>{badge.label}</span>
+                        </span>
+                        {call.call_status !== 'scheduled' && call.rescheduled_to_id && (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+                            Rescheduled
+                          </span>
+                        )}
+                      </div>
+
+                      {hasCallback && (
+                        <div
+                          title={call.callback_time_text || undefined}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold text-violet-900 bg-violet-50 border border-violet-200 rounded-md px-2 py-0.5 max-w-[210px] truncate"
+                        >
+                          <Clock size={10} className="shrink-0" />
+                          <span className="truncate">
+                            {call.callback_suggested_ms
+                              ? `Suggested: ${formatScheduledCallDateTime(call.callback_suggested_ms)}`
+                              : call.callback_time_text}
+                          </span>
+                        </div>
+                      )}
+
+                      {call.call_status === 'scheduled' && (call.scheduled_for || call.scheduled_for_ms) ? (
+                        <div className="text-[10px] font-mono text-amber-800 whitespace-nowrap">
+                          {formatScheduledCallDateTime(call.scheduled_for || call.scheduled_for_ms)}
+                          {Number(call.scheduled_for_ms || 0) <= Date.now() && (
+                            <span className="ml-1.5 font-extrabold text-rose-700">(Due)</span>
+                          )}
+                        </div>
+                      ) : cleanReason ? (
+                        <div
+                          title={cleanReason}
+                          className="text-[11px] text-[#575A51] max-w-[205px] truncate"
+                        >
+                          {cleanReason}
+                        </div>
+                      ) : null}
+
+                      {ageLabel && (
+                        <div className="text-[10px] font-mono text-[#73766C]">{ageLabel}</div>
+                      )}
+                    </div>
+                  );
+                };
+
+                const renderScoreBadge = (call: AiScreeningRecord) => {
+                  const sc = call.scorecard_json;
+                  const evaluated = Boolean(
+                    sc && sc.score_band !== 'Not Evaluated' && sc.scorer !== 'not_evaluated'
+                  );
+                  if (evaluated && sc) {
+                    return (
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-extrabold border whitespace-nowrap ${
+                          sc.overall_score >= 7.5
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : sc.overall_score >= 5.5
+                              ? 'bg-[#D4F82C]/45 text-[#111215] border-[#a8ca12]'
+                              : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        <Award size={11} className="shrink-0" />
+                        <span className="tabular-nums">{sc.overall_score.toFixed(1)}/10</span>
+                      </span>
+                    );
+                  }
+                  if (call.call_status === 'callback_requested') {
+                    return (
+                      <span className="text-[10px] font-semibold text-[#73766C] whitespace-nowrap">
+                        Not Evaluated
+                      </span>
+                    );
+                  }
+                  return <span className="text-[11px] text-[#73766C]">—</span>;
+                };
+
+                const renderAudioControl = (call: AiScreeningRecord) => {
+                  if (call.recording_status === 'available') {
+                    return (
+                      <button
+                        type="button"
+                        onClick={(e) => handleToggleInlineAudio(e, call)}
+                        disabled={audioLoadingId === call.id}
+                        aria-label={
+                          playingCall?.id === call.id && isPlaying
+                            ? `Pause recording for ${call.candidate_name}`
+                            : `Play recording for ${call.candidate_name}`
+                        }
+                        className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border text-[10px] font-bold leading-tight cursor-pointer transition-colors disabled:opacity-50 whitespace-nowrap ${
+                          playingCall?.id === call.id && isPlaying
+                            ? 'bg-[#111215] text-[#D4F82C] border-[#111215]'
+                            : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                        }`}
+                      >
+                        {audioLoadingId === call.id ? (
+                          <Loader2 size={10} className="animate-spin shrink-0" />
+                        ) : playingCall?.id === call.id && isPlaying ? (
+                          <Pause size={10} className="shrink-0" />
+                        ) : (
+                          <Play size={10} className="ml-0.5 shrink-0" />
+                        )}
+                        <span>
+                          {audioLoadingId === call.id
+                            ? 'Loading'
+                            : playingCall?.id === call.id && isPlaying
+                              ? `Pause (${formatCallDuration(currentTime)})`
+                              : 'Play Audio'}
+                        </span>
+                      </button>
+                    );
+                  }
+                  if (call.recording_status === 'processing') {
+                    return (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-sky-800 bg-sky-50 border border-sky-200 rounded-full px-2 py-0.5 whitespace-nowrap">
+                        <Loader2 size={9} className="animate-spin shrink-0" />
+                        <span>Audio syncing…</span>
+                      </span>
+                    );
+                  }
+                  if (call.recording_status === 'deleted') {
+                    return (
+                      <span className="text-[10px] text-[#73766C] whitespace-nowrap">
+                        Audio deleted
+                      </span>
+                    );
+                  }
+                  if (call.recording_status === 'pending' && isPendingScreeningCall(call)) {
+                    return (
+                      <span className="text-[10px] text-[#73766C] whitespace-nowrap">
+                        Pending audio
+                      </span>
+                    );
+                  }
+                  return (
+                    <span className="text-[10px] text-[#73766C] whitespace-nowrap">
+                      No audio
+                    </span>
+                  );
+                };
+
+                const renderDecisionSelect = (call: AiScreeningRecord, fullWidth = false) => (
+                  <select
+                    aria-label={`Recruiter decision for ${call.candidate_name}`}
+                    value={call.recruiter_decision || ''}
+                    disabled={savingDecisionId === call.id}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => handleDecisionChange(call, e.target.value)}
+                    className={`${
+                      fullWidth ? 'w-full' : 'w-[132px]'
+                    } h-8 px-2 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] text-[11px] font-bold text-[#111215] outline-none focus:border-emerald-600 cursor-pointer disabled:opacity-50`}
+                  >
+                    <option value="">Pending</option>
+                    <option value="Shortlist">Shortlist</option>
+                    <option value="Schedule interview">Schedule interview</option>
+                    <option value="Needs review">Needs review</option>
+                    <option value="Not proceeding">Not proceeding</option>
+                  </select>
+                );
+
+                const renderActionButtons = (call: AiScreeningRecord, align: 'end' | 'start' = 'end') => {
+                  const isCopied = copiedCallId === call.id;
+                  const hasFutureSuggested =
+                    Boolean(call.callback_suggested_ms) &&
+                    Number(call.callback_suggested_ms) > Date.now() + 60_000 &&
+                    !call.rescheduled_to_id;
+                  const hasPrimaryActions =
+                    isPendingScreeningCall(call) ||
+                    call.call_status === 'scheduled' ||
+                    canRescheduleScreeningCall(call);
+
+                  return (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className={`flex flex-col ${
+                        align === 'end' ? 'items-end' : 'items-start'
+                      } gap-1.5`}
+                    >
+                      {hasPrimaryActions && (
+                        <div
+                          className={`flex flex-wrap ${
+                            align === 'end' ? 'justify-end' : 'justify-start'
+                          } items-center gap-1.5`}
+                        >
+                          {isPendingScreeningCall(call) && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleSyncRow(e, call)}
+                              disabled={syncingRowId === call.id}
+                              title="Sync latest call status immediately"
+                              aria-label={`Sync call status for ${call.candidate_name}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[10px] font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                            >
+                              <RefreshCw
+                                size={10}
+                                className={syncingRowId === call.id ? 'animate-spin shrink-0' : 'shrink-0'}
+                              />
+                              <span>{syncingRowId === call.id ? 'Syncing' : 'Sync'}</span>
+                            </button>
+                          )}
+
+                          {call.call_status === 'scheduled' ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={(e) => handleDialScheduledRowNow(e, call)}
+                                disabled={dialingRowId === call.id}
+                                title="Dial candidate right now"
+                                aria-label={`Dial ${call.candidate_name} now`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#111215] bg-[#D4F82C] hover:brightness-95 text-[#111215] text-[10px] font-black cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                               >
-                                <option value="">Pending</option>
-                                <option value="Shortlist">Shortlist</option>
-                                <option value="Schedule interview">Schedule interview</option>
-                                <option value="Needs review">Needs review</option>
-                                <option value="Not proceeding">Not proceeding</option>
-                              </select>
-                            </td>
-                            <td className="px-4 py-3 text-right font-mono font-bold">
-                              ₹{Number(call.estimated_cost_inr || 0).toFixed(2)}
-                            </td>
-                            <td className="px-4 py-3 text-right">
-                              <div className="inline-flex items-center justify-end gap-1">
-                                {isPendingScreeningCall(call) && (
+                                {dialingRowId === call.id ? (
+                                  <Loader2 size={10} className="animate-spin shrink-0" />
+                                ) : (
+                                  <PhoneCall size={10} className="shrink-0" />
+                                )}
+                                <span>{dialingRowId === call.id ? 'Dialing' : 'Dial Now'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRescheduleTarget(call);
+                                }}
+                                title="Edit scheduled time or cancel"
+                                aria-label={`Edit schedule for ${call.candidate_name}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <CalendarClock size={10} className="shrink-0" />
+                                <span>Edit</span>
+                              </button>
+                            </>
+                          ) : (
+                            canRescheduleScreeningCall(call) && (
+                              <>
+                                {hasFutureSuggested && (
                                   <button
                                     type="button"
-                                    onClick={(e) => handleSyncRow(e, call)}
-                                    disabled={syncingRowId === call.id}
-                                    title="Sync latest call status immediately"
-                                    aria-label={`Sync call status for ${call.candidate_name}`}
-                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                    onClick={(e) => handleQuickRecallAtSuggested(e, call)}
+                                    disabled={dialingRowId === call.id}
+                                    title={`Recall at candidate suggested time: ${call.callback_time_text || ''}`}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-violet-300 bg-violet-100 hover:bg-violet-200 text-violet-950 text-[10px] font-black cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
                                   >
-                                    <RefreshCw size={10} className={syncingRowId === call.id ? 'animate-spin' : ''} />
-                                    <span>{syncingRowId === call.id ? 'Syncing' : 'Sync'}</span>
+                                    {dialingRowId === call.id ? (
+                                      <Loader2 size={10} className="animate-spin shrink-0" />
+                                    ) : (
+                                      <Clock size={10} className="shrink-0" />
+                                    )}
+                                    <span>
+                                      Recall · {formatScheduledCallDateTime(call.callback_suggested_ms)}
+                                    </span>
                                   </button>
-                                )}
-                                {call.call_status === 'scheduled' ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleDialScheduledRowNow(e, call)}
-                                      disabled={dialingRowId === call.id}
-                                      title="Dial candidate right now"
-                                      aria-label={`Dial ${call.candidate_name} now`}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#111215] bg-[#D4F82C] hover:brightness-95 text-[#111215] text-[10px] font-black cursor-pointer disabled:opacity-50"
-                                    >
-                                      {dialingRowId === call.id ? (
-                                        <Loader2 size={10} className="animate-spin" />
-                                      ) : (
-                                        <PhoneCall size={10} />
-                                      )}
-                                      <span>{dialingRowId === call.id ? 'Dialing' : 'Dial Now'}</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setRescheduleTarget(call);
-                                      }}
-                                      title="Edit scheduled time or cancel"
-                                      aria-label={`Edit schedule for ${call.candidate_name}`}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-400/70 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer"
-                                    >
-                                      <CalendarClock size={10} />
-                                      <span>Edit</span>
-                                    </button>
-                                  </>
-                                ) : (
-                                  canRescheduleScreeningCall(call) && (
-                                    <>
-                                      {call.callback_suggested_ms &&
-                                        call.callback_suggested_ms > Date.now() + 60_000 &&
-                                        !call.rescheduled_to_id && (
-                                          <button
-                                            type="button"
-                                            onClick={(e) => handleQuickRecallAtSuggested(e, call)}
-                                            disabled={dialingRowId === call.id}
-                                            title={`Recall at candidate suggested time: ${call.callback_time_text || ''}`}
-                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-violet-400 bg-violet-100 hover:bg-violet-200 text-violet-950 text-[10px] font-black cursor-pointer disabled:opacity-50"
-                                          >
-                                            <Clock size={10} />
-                                            <span>
-                                              Recall ({formatScheduledCallDateTime(call.callback_suggested_ms)})
-                                            </span>
-                                          </button>
-                                        )}
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setRescheduleTarget(call);
-                                        }}
-                                        title="Reschedule or recall candidate"
-                                        aria-label={`Reschedule AI call for ${call.candidate_name}`}
-                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-400/70 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer"
-                                      >
-                                        <CalendarClock size={10} />
-                                        <span>{call.callback_requested ? 'Recall / Edit' : 'Reschedule'}</span>
-                                      </button>
-                                    </>
-                                  )
                                 )}
                                 <button
                                   type="button"
-                                  onClick={(e) => handleCopyCallShareLink(e, call)}
-                                  title="Copy public read-only report link"
-                                  aria-label={`Copy shareable report link for ${call.candidate_name}`}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#E4E7DC] bg-white hover:bg-[#F0F2EB] text-[#111215] text-[10px] font-bold cursor-pointer"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRescheduleTarget(call);
+                                  }}
+                                  title="Reschedule or pick custom recall time"
+                                  aria-label={`Reschedule AI call for ${call.candidate_name}`}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer whitespace-nowrap shrink-0"
                                 >
-                                  {isCopied ? <Check size={10} className="text-emerald-700" /> : <Share2 size={10} />}
-                                  <span>{isCopied ? 'Copied' : 'Share'}</span>
+                                  <CalendarClock size={10} className="shrink-0" />
+                                  <span>{hasFutureSuggested ? 'Edit' : call.callback_requested ? 'Recall / Edit' : 'Reschedule'}</span>
                                 </button>
-                                <Link
-                                  to={`/recruiter/ai-screening/${call.id}`}
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[10px] font-bold"
-                                >
-                                  <span>Report</span>
-                                  <ExternalLink size={10} />
-                                </Link>
+                              </>
+                            )
+                          )}
+                        </div>
+                      )}
+
+                      <div
+                        className={`flex items-center ${
+                          align === 'end' ? 'justify-end' : 'justify-start'
+                        } gap-1.5`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => handleCopyCallShareLink(e, call)}
+                          title="Copy public read-only report link"
+                          aria-label={`Copy shareable report link for ${call.candidate_name}`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#E4E7DC] bg-white hover:bg-[#F0F2EB] text-[#111215] text-[10px] font-bold cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          {isCopied ? (
+                            <Check size={10} className="text-emerald-700 shrink-0" />
+                          ) : (
+                            <Share2 size={10} className="shrink-0" />
+                          )}
+                          <span>{isCopied ? 'Copied' : 'Share'}</span>
+                        </button>
+                        <Link
+                          to={`/recruiter/ai-screening/${call.id}`}
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-[10px] font-bold whitespace-nowrap shrink-0"
+                        >
+                          <span>Report</span>
+                          <ExternalLink size={10} className="shrink-0" />
+                        </Link>
+                      </div>
+                    </div>
+                  );
+                };
+
+                if (filteredAndSortedCalls.length === 0) {
+                  return (
+                    <div className="px-4 py-10 text-center text-xs text-[#575A51]">
+                      {usage.recentCalls.length === 0 ? (
+                        'No outbound AI screening calls recorded yet.'
+                      ) : (
+                        <span className="inline-flex items-center gap-2">
+                          <Filter size={13} />
+                          <span>No calls match your current search or filter criteria.</span>
+                        </span>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
+                  <>
+                    {/* Mobile & Compact Card View (< md) */}
+                    <div className="md:hidden divide-y divide-[#E4E7DC]">
+                      {filteredAndSortedCalls.map((call) => (
+                        <div
+                          key={call.id}
+                          onClick={() => navigate(`/recruiter/ai-screening/${call.id}`)}
+                          className="p-4 space-y-3 hover:bg-[#F8F9F5] cursor-pointer transition-colors"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="font-bold text-sm text-[#111215] truncate">
+                                {call.candidate_name}
                               </div>
-                            </td>
+                              <div className="text-[11px] font-mono text-[#575A51] tabular-nums">
+                                {call.candidate_phone}
+                              </div>
+                              <div className="text-xs font-semibold text-[#383A33] mt-1 truncate">
+                                {call.job_title} · <span className="text-[#575A51] font-medium">{displayCallLanguage(call)}</span>
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <div className="font-mono font-bold text-xs text-[#111215] tabular-nums">
+                                {formatCallDuration(call.call_duration)}
+                              </div>
+                              <div className="font-mono font-semibold text-[11px] text-[#575A51] tabular-nums">
+                                ₹{Number(call.estimated_cost_inr || 0).toFixed(2)}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            {renderStatusBlock(call)}
+                            <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                              {renderScoreBadge(call)}
+                              {renderAudioControl(call)}
+                            </div>
+                          </div>
+
+                          <div className="pt-2 border-t border-[#E4E7DC]/70 flex flex-wrap items-center justify-between gap-2.5">
+                            <div className="w-[155px]">{renderDecisionSelect(call, true)}</div>
+                            {renderActionButtons(call, 'end')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Desktop & Tablet Semantic Sticky Table (>= md) */}
+                    <div
+                      tabIndex={0}
+                      role="region"
+                      aria-labelledby={recentCallsHeadingId}
+                      className="hidden md:block overflow-x-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600/40"
+                    >
+                      <table className="w-full text-left border-separate border-spacing-0 text-xs">
+                        <thead className="sticky top-0 z-10">
+                          <tr className="bg-[#F8F9F5] text-[10px] font-bold uppercase tracking-wider text-[#575A51]">
+                            <th
+                              scope="col"
+                              className="sticky left-0 z-20 bg-[#F8F9F5] px-4 py-3 border-b border-[#E4E7DC] whitespace-nowrap"
+                            >
+                              Candidate
+                            </th>
+                            <th scope="col" className="px-4 py-3 border-b border-[#E4E7DC] whitespace-nowrap">
+                              Role &amp; Language
+                            </th>
+                            <th scope="col" className="px-4 py-3 border-b border-[#E4E7DC] whitespace-nowrap">
+                              Status &amp; Timing
+                            </th>
+                            <th scope="col" className="px-4 py-3 border-b border-[#E4E7DC] whitespace-nowrap">
+                              Score &amp; Audio
+                            </th>
+                            <th
+                              scope="col"
+                              className="px-4 py-3 border-b border-[#E4E7DC] text-right whitespace-nowrap"
+                            >
+                              Duration &amp; Cost
+                            </th>
+                            <th scope="col" className="px-4 py-3 border-b border-[#E4E7DC] whitespace-nowrap">
+                              Decision
+                            </th>
+                            <th
+                              scope="col"
+                              className="px-4 py-3 border-b border-[#E4E7DC] text-right whitespace-nowrap"
+                            >
+                              Actions
+                            </th>
                           </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                        </thead>
+                        <tbody>
+                          {filteredAndSortedCalls.map((call) => (
+                            <tr
+                              key={call.id}
+                              onClick={() => navigate(`/recruiter/ai-screening/${call.id}`)}
+                              className="group bg-white hover:bg-[#F8F9F5] cursor-pointer transition-colors align-middle"
+                            >
+                              <th
+                                scope="row"
+                                className="sticky left-0 z-10 bg-white group-hover:bg-[#F8F9F5] transition-colors px-4 py-3.5 border-b border-[#E4E7DC] font-normal text-left min-w-[155px]"
+                              >
+                                <div
+                                  title={call.candidate_name}
+                                  className="font-bold text-[#111215] max-w-[165px] truncate"
+                                >
+                                  {call.candidate_name}
+                                </div>
+                                <div className="text-[11px] font-mono text-[#575A51] tabular-nums whitespace-nowrap mt-0.5">
+                                  {call.candidate_phone}
+                                </div>
+                              </th>
+                              <td className="px-4 py-3.5 border-b border-[#E4E7DC] min-w-[145px]">
+                                <div
+                                  title={call.job_title}
+                                  className="font-semibold text-[#111215] max-w-[180px] truncate"
+                                >
+                                  {call.job_title}
+                                </div>
+                                <div className="text-[11px] text-[#575A51] whitespace-nowrap mt-0.5">
+                                  {displayCallLanguage(call)}
+                                </div>
+                              </td>
+                              <td className="px-4 py-3.5 border-b border-[#E4E7DC] min-w-[185px]">
+                                {renderStatusBlock(call)}
+                              </td>
+                              <td
+                                className="px-4 py-3.5 border-b border-[#E4E7DC] whitespace-nowrap"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="flex flex-col items-start gap-1.5">
+                                  <div>{renderScoreBadge(call)}</div>
+                                  <div>{renderAudioControl(call)}</div>
+                                </div>
+                              </td>
+                              <td className="px-4 py-3.5 border-b border-[#E4E7DC] text-right whitespace-nowrap">
+                                <div className="font-mono font-bold text-[#111215] tabular-nums">
+                                  {formatCallDuration(call.call_duration)}
+                                </div>
+                                <div className="text-[11px] font-mono font-semibold text-[#575A51] tabular-nums mt-0.5">
+                                  ₹{Number(call.estimated_cost_inr || 0).toFixed(2)}
+                                </div>
+                              </td>
+                              <td
+                                className="px-4 py-3.5 border-b border-[#E4E7DC] whitespace-nowrap"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {renderDecisionSelect(call)}
+                              </td>
+                              <td className="px-4 py-3.5 border-b border-[#E4E7DC] text-right whitespace-nowrap">
+                                {renderActionButtons(call, 'end')}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           </>
         ) : null}
