@@ -1,19 +1,47 @@
+import fs from 'fs';
 import path from 'path';
+import { parseEnv } from 'util';
 import { defineConfig, loadEnv, Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
-function localServerlessPlugin(env: Record<string, string>): Plugin {
+function readEnvFile(filePath: string): Record<string, string> {
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    return parseEnv(fs.readFileSync(filePath, 'utf-8')) as Record<string, string>;
+  } catch {
+    return {};
+  }
+}
+
+function localServerlessPlugin(mode: string): Plugin {
+  const syncLocalEnv = () => {
+    const loaded = loadEnv(mode, '.', '');
+    const envFiles = [
+      '.env',
+      '.env.local',
+      `.env.${mode}`,
+      `.env.${mode}.local`,
+    ].reduce<Record<string, string>>((acc, file) => {
+      Object.assign(acc, readEnvFile(path.resolve('.', file)));
+      return acc;
+    }, {});
+    // File values override stale in-memory process.env when .env changes under a running Vite server
+    Object.assign(process.env, loaded, envFiles);
+  };
+
   return {
     name: 'local-serverless-api',
     configureServer(server) {
       // Inject server-only env variables into process.env for local handlers
-      Object.assign(process.env, env);
+      syncLocalEnv();
 
       server.middlewares.use(async (req, res, next) => {
         if (!req.url?.startsWith('/api/')) {
           return next();
         }
+        // Refresh .env values so edits like SARVAM_APP_VERSION=auto apply right away locally
+        syncLocalEnv();
 
         const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
         const pathname = urlObj.pathname;
@@ -131,7 +159,7 @@ export default defineConfig(({ mode }) => {
           }
         }
       },
-      plugins: [tailwindcss(), react(), localServerlessPlugin(env)],
+      plugins: [tailwindcss(), react(), localServerlessPlugin(mode)],
       optimizeDeps: {
         esbuildOptions: {
           target: 'esnext',
