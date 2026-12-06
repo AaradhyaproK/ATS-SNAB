@@ -97,6 +97,16 @@ export interface ScreeningPreviewResponse {
 export interface AiScreeningUsageResponse {
   success: boolean;
   sarvamConfigured: boolean;
+  sarvamAgentInfo?: {
+    appId: string | null;
+    deploymentId: string | null;
+    deploymentName: string | null;
+    versionMode: 'auto' | 'pinned';
+    configuredVersion: string;
+    activeVersion: number | null;
+    deployedVersion: number | null;
+    isOutdatedPin: boolean;
+  } | null;
   missingSarvamKeys: string[];
   dayKey: string;
   monthKey: string;

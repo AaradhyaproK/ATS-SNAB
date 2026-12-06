@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 
 import {
+  getSarvamConfig,
+  getSarvamAgentRuntimeInfo,
+  clearSarvamDeploymentCacheForTests,
   normalizePhoneToE164,
   normalizeSarvamLanguage,
   createSarvamOutboundCall,
@@ -1861,4 +1864,106 @@ test('Scenario 28: Short callback calls transition to callback_requested, scrub 
     }),
     (err) => err.code === 'CALL_ALREADY_COMPLETED'
   );
+});
+
+test('Scenario 29: SARVAM_APP_VERSION=auto or unset resolves latest active deployment automatically (v4 -> v5) and flags outdated pin', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_DEPLOYMENT_ID: process.env.SARVAM_DEPLOYMENT_ID,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test_key';
+  process.env.SARVAM_ORG_ID = 'org_1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws_1';
+  process.env.SARVAM_APP_ID = 'Interviewxp-124d046f-f932';
+  process.env.SARVAM_DEPLOYMENT_ID = 'InterviewXp-bc4ddb62-7900';
+  process.env.SARVAM_CONNECTION_ID = 'conn_1';
+  process.env.SARVAM_AGENT_PHONE = '+918064265512';
+  delete process.env.SARVAM_APP_VERSION;
+
+  let deployedVer = 4;
+  const outboundPayloads = [];
+
+  global.fetch = async (url, opts) => {
+    const urlStr = String(url);
+    if (urlStr.includes('/deployments')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            {
+              deployment_id: 'InterviewXp-bc4ddb62-7900',
+              app_id: 'Interviewxp-124d046f-f932',
+              app_version: deployedVer,
+              status: 'active',
+              name: 'InterviewXpert Screening Line',
+            },
+          ],
+        }),
+        text: async () => '',
+      };
+    }
+    const parsed = JSON.parse(opts.body);
+    outboundPayloads.push(parsed);
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ attempt_id: `att_v_${parsed.app_config.app_version}` }),
+    };
+  };
+
+  try {
+    clearSarvamDeploymentCacheForTests();
+    const cfgUnset = getSarvamConfig();
+    assert.equal(cfgUnset.configured, true);
+    assert.equal(cfgUnset.appVersionMode, 'auto');
+
+    // 1. Unset SARVAM_APP_VERSION resolves live deployed v4 automatically
+    const call1 = await createSarvamOutboundCall({
+      candidatePhone: '9876543210',
+      agentVariables: { candidate_name: 'Aaradhya' },
+    });
+    assert.equal(call1.appVersion, 4);
+    assert.equal(outboundPayloads[0].app_config.app_version, 4);
+
+    // 2. When Sarvam deployment bumps to v5 with SARVAM_APP_VERSION=auto, new calls auto-pick v5
+    process.env.SARVAM_APP_VERSION = 'auto';
+    clearSarvamDeploymentCacheForTests();
+    deployedVer = 5;
+    const call2 = await createSarvamOutboundCall({
+      candidatePhone: '9876543210',
+      agentVariables: { candidate_name: 'Aaradhya' },
+    });
+    assert.equal(call2.appVersion, 5);
+    assert.equal(outboundPayloads[1].app_config.app_version, 5);
+
+    const runtimeAuto = await getSarvamAgentRuntimeInfo();
+    assert.equal(runtimeAuto.activeVersion, 5);
+    assert.equal(runtimeAuto.deployedVersion, 5);
+    assert.equal(runtimeAuto.versionMode, 'auto');
+    assert.equal(runtimeAuto.isOutdatedPin, false);
+
+    // 3. Stale manual pin (e.g. SARVAM_APP_VERSION=1) surfaces isOutdatedPin alert
+    process.env.SARVAM_APP_VERSION = '1';
+    const runtimeStale = await getSarvamAgentRuntimeInfo();
+    assert.equal(runtimeStale.versionMode, 'pinned');
+    assert.equal(runtimeStale.activeVersion, 1);
+    assert.equal(runtimeStale.deployedVersion, 5);
+    assert.equal(runtimeStale.isOutdatedPin, true);
+  } finally {
+    clearSarvamDeploymentCacheForTests();
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });

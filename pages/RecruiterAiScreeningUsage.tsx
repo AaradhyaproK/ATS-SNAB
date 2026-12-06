@@ -1147,10 +1147,36 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
             </div>
 
             {usage?.sarvamConfigured && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[11px]">
-                <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                <span>Connected</span>
-              </span>
+              usage.sarvamAgentInfo?.isOutdatedPin ? (
+                <span
+                  title={`Server has SARVAM_APP_VERSION=${usage.sarvamAgentInfo.configuredVersion}, while Sarvam deployment is v${usage.sarvamAgentInfo.deployedVersion}. Set SARVAM_APP_VERSION=auto in server env.`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-900 border border-amber-300 font-bold text-[11px]"
+                >
+                  <span className="h-2 w-2 rounded-full bg-amber-500" />
+                  <span>
+                    Agent v{usage.sarvamAgentInfo.activeVersion} Pinned (v{usage.sarvamAgentInfo.deployedVersion} live — set auto)
+                  </span>
+                </span>
+              ) : (
+                <span
+                  title={
+                    usage.sarvamAgentInfo?.deploymentName
+                      ? `${usage.sarvamAgentInfo.deploymentName} (${usage.sarvamAgentInfo.deploymentId || ''})`
+                      : undefined
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[11px]"
+                >
+                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                  <span>
+                    Connected
+                    {usage.sarvamAgentInfo?.activeVersion
+                      ? ` · Agent v${usage.sarvamAgentInfo.activeVersion}${
+                          usage.sarvamAgentInfo.versionMode === 'auto' ? ' (Auto)' : ' (Pinned)'
+                        }`
+                      : ''}
+                  </span>
+                </span>
+              )
             )}
           </div>
         </div>

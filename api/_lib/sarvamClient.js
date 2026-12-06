@@ -2,9 +2,48 @@ import crypto from 'node:crypto';
 
 const SARVAM_APPS_BASE = 'https://apps.sarvam.ai/api';
 const SARVAM_TRANSLATE_URL = 'https://api.sarvam.ai/translate';
+const DEPLOYMENT_CACHE_TTL_MS = 60_000;
+
+let deploymentCache = {
+  key: '',
+  expiresAt: 0,
+  items: null,
+};
+
+export function clearSarvamDeploymentCacheForTests() {
+  deploymentCache = {
+    key: '',
+    expiresAt: 0,
+    items: null,
+  };
+}
 
 function cleanEnv(value) {
   return String(value || '').replace(/^['"]|['"]$/g, '').trim();
+}
+
+function parseAppVersionSetting(rawValue) {
+  const cleaned = cleanEnv(rawValue);
+  if (!cleaned || /^(auto|latest|current|deployed|0)$/i.test(cleaned)) {
+    return {
+      mode: 'auto',
+      version: null,
+      raw: cleaned || 'auto',
+    };
+  }
+  const parsed = Number.parseInt(cleaned, 10);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return {
+      mode: 'pinned',
+      version: parsed,
+      raw: String(parsed),
+    };
+  }
+  return {
+    mode: 'auto',
+    version: null,
+    raw: cleaned,
+  };
 }
 
 export function getSarvamConfig() {
@@ -12,6 +51,7 @@ export function getSarvamConfig() {
   const orgId = cleanEnv(process.env.SARVAM_ORG_ID);
   const workspaceId = cleanEnv(process.env.SARVAM_WORKSPACE_ID);
   const appId = cleanEnv(process.env.SARVAM_APP_ID);
+  const deploymentId = cleanEnv(process.env.SARVAM_DEPLOYMENT_ID);
   const appVersionRaw = cleanEnv(process.env.SARVAM_APP_VERSION);
   const connectionId = cleanEnv(process.env.SARVAM_CONNECTION_ID);
   const agentPhone = cleanEnv(process.env.SARVAM_AGENT_PHONE);
@@ -24,7 +64,6 @@ export function getSarvamConfig() {
     SARVAM_ORG_ID: orgId,
     SARVAM_WORKSPACE_ID: workspaceId,
     SARVAM_APP_ID: appId,
-    SARVAM_APP_VERSION: appVersionRaw,
     SARVAM_CONNECTION_ID: connectionId,
     SARVAM_AGENT_PHONE: agentPhone,
   };
@@ -33,28 +72,30 @@ export function getSarvamConfig() {
     .filter(([, val]) => !val)
     .map(([key]) => key);
 
-  const parsedVersion = Number.parseInt(appVersionRaw || '1', 10);
+  const primaryVersionSpec = parseAppVersionSetting(appVersionRaw);
   const appId3m = cleanEnv(process.env.SARVAM_APP_ID_3M || process.env.SARVAM_APP_ID_180);
-  const appVersion3m = Number.parseInt(
-    cleanEnv(process.env.SARVAM_APP_VERSION_3M || process.env.SARVAM_APP_VERSION_180) || appVersionRaw || '1',
-    10
-  );
+  const raw3mVersion = cleanEnv(process.env.SARVAM_APP_VERSION_3M || process.env.SARVAM_APP_VERSION_180);
+  const versionSpec3m = raw3mVersion ? parseAppVersionSetting(raw3mVersion) : primaryVersionSpec;
+
   const appId5m = cleanEnv(process.env.SARVAM_APP_ID_5M || process.env.SARVAM_APP_ID_300);
-  const appVersion5m = Number.parseInt(
-    cleanEnv(process.env.SARVAM_APP_VERSION_5M || process.env.SARVAM_APP_VERSION_300) || appVersionRaw || '1',
-    10
-  );
+  const raw5mVersion = cleanEnv(process.env.SARVAM_APP_VERSION_5M || process.env.SARVAM_APP_VERSION_300);
+  const versionSpec5m = raw5mVersion ? parseAppVersionSetting(raw5mVersion) : primaryVersionSpec;
 
   return {
     apiKey,
     orgId,
     workspaceId,
     appId,
-    appVersion: Number.isFinite(parsedVersion) && parsedVersion > 0 ? parsedVersion : 1,
+    deploymentId: deploymentId || null,
+    appVersionMode: primaryVersionSpec.mode,
+    appVersionRaw: primaryVersionSpec.raw,
+    appVersion: primaryVersionSpec.version,
     appId3m: appId3m || null,
-    appVersion3m: Number.isFinite(appVersion3m) && appVersion3m > 0 ? appVersion3m : 1,
+    appVersionMode3m: versionSpec3m.mode,
+    appVersion3m: versionSpec3m.version,
     appId5m: appId5m || null,
-    appVersion5m: Number.isFinite(appVersion5m) && appVersion5m > 0 ? appVersion5m : 1,
+    appVersionMode5m: versionSpec5m.mode,
+    appVersion5m: versionSpec5m.version,
     connectionId,
     agentPhone,
     webhookId,
@@ -146,6 +187,179 @@ function extractSarvamErrorMessage(data, text, status) {
   return typeof rawErr === 'string' ? rawErr : JSON.stringify(rawErr);
 }
 
+export async function fetchSarvamDeployments(cfgInput = null, { forceRefresh = false } = {}) {
+  const cfg = cfgInput || getSarvamConfig();
+  if (!cfg.apiKey || !cfg.orgId || !cfg.workspaceId) return [];
+
+  const cacheKey = `${cfg.orgId}:${cfg.workspaceId}:${cfg.apiKey.slice(-6)}`;
+  const now = Date.now();
+  if (!forceRefresh && deploymentCache.key === cacheKey && deploymentCache.expiresAt > now && Array.isArray(deploymentCache.items)) {
+    return deploymentCache.items;
+  }
+
+  const url = `${SARVAM_APPS_BASE}/app-authoring/v1/orgs/${encodeURIComponent(cfg.orgId)}/workspaces/${encodeURIComponent(cfg.workspaceId)}/deployments`;
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'X-API-Key': cfg.apiKey,
+    },
+    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined,
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    const err = new Error(`Sarvam deployments lookup failed (${response.status}): ${errText.slice(0, 200)}`);
+    err.statusCode = response.status >= 400 && response.status < 500 ? response.status : 502;
+    throw err;
+  }
+
+  const data = await response.json().catch(() => ({}));
+  const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+  deploymentCache = {
+    key: cacheKey,
+    expiresAt: now + DEPLOYMENT_CACHE_TTL_MS,
+    items,
+  };
+  return items;
+}
+
+function selectBestDeploymentForApp(items, { appId, deploymentId }) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+
+  if (deploymentId) {
+    const byId = items.find(
+      (d) =>
+        d &&
+        d.deployment_id === deploymentId &&
+        Number.isFinite(Number(d.app_version)) &&
+        Number(d.app_version) > 0 &&
+        (!appId || d.app_id === appId)
+    );
+    if (byId) return byId;
+  }
+
+  const matchingApp = items.filter(
+    (d) =>
+      d &&
+      (!appId || d.app_id === appId) &&
+      Number.isFinite(Number(d.app_version)) &&
+      Number(d.app_version) > 0
+  );
+  if (matchingApp.length === 0) return null;
+
+  matchingApp.sort((a, b) => {
+    const activeA = String(a.status || '').toLowerCase() === 'active' ? 1 : 0;
+    const activeB = String(b.status || '').toLowerCase() === 'active' ? 1 : 0;
+    if (activeB !== activeA) return activeB - activeA;
+    const verDiff = Number(b.app_version) - Number(a.app_version);
+    if (verDiff !== 0) return verDiff;
+    const timeA = Date.parse(a.updated_at || a.created_at || 0) || 0;
+    const timeB = Date.parse(b.updated_at || b.created_at || 0) || 0;
+    return timeB - timeA;
+  });
+
+  return matchingApp[0];
+}
+
+export async function resolveSarvamAppVersionForCall(
+  cfg,
+  chosenAppId,
+  variant = 'default',
+  options = {}
+) {
+  const mode =
+    variant === '3m'
+      ? cfg.appVersionMode3m
+      : variant === '5m'
+        ? cfg.appVersionMode5m
+        : cfg.appVersionMode;
+  const pinnedVersion =
+    variant === '3m'
+      ? cfg.appVersion3m
+      : variant === '5m'
+        ? cfg.appVersion5m
+        : cfg.appVersion;
+
+  if (mode === 'pinned' && Number.isFinite(pinnedVersion) && pinnedVersion > 0) {
+    return pinnedVersion;
+  }
+
+  try {
+    const items = await fetchSarvamDeployments(cfg, options);
+    const match = selectBestDeploymentForApp(items, {
+      appId: chosenAppId,
+      deploymentId: chosenAppId === cfg.appId ? cfg.deploymentId : null,
+    });
+    const resolvedVer = Number.parseInt(String(match?.app_version || ''), 10);
+    if (Number.isFinite(resolvedVer) && resolvedVer > 0) {
+      return resolvedVer;
+    }
+  } catch (err) {
+    const cachedMatch = selectBestDeploymentForApp(deploymentCache.items, {
+      appId: chosenAppId,
+      deploymentId: chosenAppId === cfg.appId ? cfg.deploymentId : null,
+    });
+    const cachedVer = Number.parseInt(String(cachedMatch?.app_version || ''), 10);
+    if (Number.isFinite(cachedVer) && cachedVer > 0) {
+      return cachedVer;
+    }
+    throw err;
+  }
+
+  const err = new Error(
+    `Unable to automatically determine latest Sarvam app_version for ${chosenAppId}. Ensure an active deployment exists in Sarvam Samvaad or set SARVAM_APP_VERSION.`
+  );
+  err.statusCode = 502;
+  throw err;
+}
+
+export async function getSarvamAgentRuntimeInfo(cfgInput = null) {
+  const cfg = cfgInput || getSarvamConfig();
+  let deployed = null;
+  if (cfg.configured) {
+    try {
+      const items = await fetchSarvamDeployments(cfg);
+      deployed = selectBestDeploymentForApp(items, {
+        appId: cfg.appId,
+        deploymentId: cfg.deploymentId,
+      });
+    } catch {
+      deployed = selectBestDeploymentForApp(deploymentCache.items, {
+        appId: cfg.appId,
+        deploymentId: cfg.deploymentId,
+      });
+    }
+  }
+
+  const deployedVersion =
+    deployed && Number.isFinite(Number(deployed.app_version)) && Number(deployed.app_version) > 0
+      ? Number(deployed.app_version)
+      : null;
+
+  const activeVersion =
+    cfg.appVersionMode === 'pinned'
+      ? cfg.appVersion
+      : deployedVersion;
+
+  const isOutdatedPin = Boolean(
+    cfg.appVersionMode === 'pinned' &&
+      cfg.appVersion !== null &&
+      deployedVersion !== null &&
+      cfg.appVersion < deployedVersion
+  );
+
+  return {
+    appId: cfg.appId || null,
+    deploymentId: deployed?.deployment_id || cfg.deploymentId || null,
+    deploymentName: deployed?.name || null,
+    versionMode: cfg.appVersionMode,
+    configuredVersion: cfg.appVersionRaw,
+    activeVersion,
+    deployedVersion,
+    isOutdatedPin,
+  };
+}
+
 export async function createSarvamOutboundCall({
   candidatePhone,
   agentVariables,
@@ -156,14 +370,15 @@ export async function createSarvamOutboundCall({
   const cfg = assertSarvamConfigured();
   const durSec = Number(maxDurationSeconds || agentVariables?.max_duration_seconds || 0);
   let chosenAppId = cfg.appId;
-  let chosenAppVersion = cfg.appVersion;
+  let variant = 'default';
   if (durSec > 0 && durSec <= 180 && cfg.appId3m) {
     chosenAppId = cfg.appId3m;
-    chosenAppVersion = cfg.appVersion3m || 1;
+    variant = '3m';
   } else if (durSec > 180 && durSec <= 300 && cfg.appId5m) {
     chosenAppId = cfg.appId5m;
-    chosenAppVersion = cfg.appVersion5m || 1;
+    variant = '5m';
   }
+  const chosenAppVersion = await resolveSarvamAppVersionForCall(cfg, chosenAppId, variant);
   const normalizedAgentPhone = normalizePhoneToE164(cfg.agentPhone) || cfg.agentPhone;
   const normalizedUserPhone = normalizePhoneToE164(candidatePhone);
 

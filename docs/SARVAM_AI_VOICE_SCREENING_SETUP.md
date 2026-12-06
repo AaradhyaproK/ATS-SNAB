@@ -4,7 +4,7 @@
 
 InterviewXpert extends its existing React + Vite + Vercel Serverless + Cloud Firestore + Private Amazon S3 stack with a dedicated outbound AI phone screening subsystem powered by **Sarvam Voice Agents (Samvaad)**:
 
-- **Single Reusable Sarvam Agent**: One Samvaad voice agent (`SARVAM_APP_ID` / `SARVAM_APP_VERSION`) serves all candidates and jobs via dynamic `agent_variables` and an `on_start` context hook (`/api/ai-screening/on-start`).
+- **Single Reusable Sarvam Agent**: One Samvaad voice agent (`SARVAM_APP_ID`, with optional `SARVAM_APP_VERSION=auto` to resolve the latest active deployment automatically) serves all candidates and jobs via dynamic `agent_variables` and an `on_start` context hook (`/api/ai-screening/on-start`).
 - **Authenticated Backend Endpoints** (`api/ai-screening.js` + `api/_lib/*`):
   - `POST /api/ai-screening/start` (`dryRun: true` previews eligibility & personalized questions; `confirmed: true` triggers outbound call via Sarvam Instant Outbound API)
   - `POST /api/ai-screening/on-start` (Sarvam `on_start` API hook returning sanitized candidate + JD context)
@@ -34,7 +34,8 @@ SARVAM_API_KEY=
 SARVAM_ORG_ID=
 SARVAM_WORKSPACE_ID=
 SARVAM_APP_ID=
-SARVAM_APP_VERSION=
+SARVAM_APP_VERSION=auto
+SARVAM_DEPLOYMENT_ID=
 SARVAM_CONNECTION_ID=
 SARVAM_AGENT_PHONE=
 

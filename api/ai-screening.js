@@ -8,6 +8,7 @@ import {
 } from './_lib/firebaseServer.js';
 import {
   getSarvamConfig,
+  getSarvamAgentRuntimeInfo,
   normalizePhoneToE164,
   normalizeSarvamLanguage,
   createSarvamOutboundCall,
@@ -2688,9 +2689,12 @@ async function handleUsage(req, res) {
   const avgCostPerCandidate =
     monthlyConnected > 0 ? Number((monthlyTotalCost / monthlyConnected).toFixed(2)) : 0;
 
+  const sarvamAgentInfo = await getSarvamAgentRuntimeInfo(sarvamCfg).catch(() => null);
+
   return res.status(200).json({
     success: true,
     sarvamConfigured: sarvamCfg.configured,
+    sarvamAgentInfo,
     missingSarvamKeys: sarvamCfg.missingKeys,
     dayKey,
     monthKey,
