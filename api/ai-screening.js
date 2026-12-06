@@ -19,6 +19,7 @@ import {
   getShortLivedRecordingUrl,
   streamPrivateRecordingFromS3,
   deletePrivateRecording,
+  resolveViewableDocumentUrl,
 } from './_lib/s3PrivateStorage.js';
 import {
   buildSanitizedScreeningContext,
@@ -237,6 +238,144 @@ export function serializePublicSharedScreening(docData) {
     recruiter_decision: null,
     recruiter_notes: '',
     is_public_shared: true,
+  };
+}
+
+function formatProfileFieldText(val) {
+  if (val === null || val === undefined) return null;
+  if (typeof val === 'string') return val.trim() || null;
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) {
+    const parts = val.map((item) => formatProfileFieldText(item)).filter(Boolean);
+    return parts.length > 0 ? parts.join('; ') : null;
+  }
+  if (typeof val === 'object') {
+    const primary = val.degree || val.qualification || val.name || val.title || val.label || '';
+    const secondary = val.institution || val.college || val.university || val.company || '';
+    const tertiary = val.year || val.passingYear || '';
+    const structured = [
+      String(primary || '').trim(),
+      String(secondary || '').trim(),
+      tertiary ? `(${String(tertiary).trim()})` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    if (structured) return structured;
+    const flat = Object.values(val)
+      .filter((v) => typeof v === 'string' || typeof v === 'number')
+      .map((v) => String(v).trim())
+      .filter(Boolean)
+      .join(' · ');
+    return flat || null;
+  }
+  return null;
+}
+
+export async function enrichScreeningWithResumeData(db, screeningData) {
+  if (!screeningData) return screeningData;
+  let candidate = null;
+  try {
+    candidate = await resolveCandidateRecord(
+      db,
+      screeningData.candidate_id,
+      screeningData.candidate_email || ''
+    );
+  } catch {
+    candidate = null;
+  }
+
+  const rawResumeUrl = String(
+    screeningData.candidate_resume_url ||
+      candidate?.resumeUrl ||
+      candidate?.resumeURL ||
+      candidate?.candidateResumeURL ||
+      candidate?.resume_url ||
+      ''
+  ).trim();
+
+  const viewableResumeUrl = rawResumeUrl
+    ? await resolveViewableDocumentUrl(rawResumeUrl, { expiresInSeconds: 900 }).catch(() => rawResumeUrl)
+    : null;
+
+  const resumeFileName =
+    String(
+      screeningData.candidate_resume_file_name ||
+        candidate?.resumeFileName ||
+        candidate?.fileName ||
+        ''
+    ).trim() || null;
+
+  const rawResumeText = String(
+    screeningData.candidate_resume_text ||
+      candidate?.resumeText ||
+      candidate?.additionalText ||
+      candidate?.profile?.resumeText ||
+      ''
+  ).trim();
+
+  const ctx = screeningData.sanitized_context_json || screeningData.context_summary || {};
+  const snapshotSkills =
+    Array.isArray(candidate?.skills) && candidate.skills.length > 0
+      ? candidate.skills
+      : Array.isArray(ctx?.technical_skills)
+        ? ctx.technical_skills
+        : Array.isArray(ctx?.candidate_skills)
+          ? ctx.candidate_skills
+          : [];
+
+  const candidateProfileSnapshot = {
+    current_role: formatProfileFieldText(
+      candidate?.currentRole ||
+        candidate?.designation ||
+        candidate?.profile?.designation ||
+        ctx?.current_role
+    ),
+    current_company: formatProfileFieldText(
+      candidate?.currentCompanyName ||
+        candidate?.currentCompany ||
+        candidate?.company ||
+        ctx?.current_company
+    ),
+    current_city: formatProfileFieldText(
+      candidate?.currentCity ||
+        candidate?.location ||
+        candidate?.city ||
+        ctx?.current_location
+    ),
+    qualification: formatProfileFieldText(
+      candidate?.qualificationBasic ||
+        candidate?.education ||
+        candidate?.degree
+    ),
+    total_experience_years:
+      candidate?.totalExperienceYears ??
+      candidate?.experienceYears ??
+      ctx?.total_experience_years ??
+      null,
+    total_experience_months: candidate?.totalExperienceMonths ?? null,
+    is_fresher: Boolean(candidate?.isFresher || ctx?.is_fresher),
+    skills: snapshotSkills.map((s) => formatProfileFieldText(s)).filter(Boolean).slice(0, 20),
+    resume_summary: formatProfileFieldText(
+      candidate?.summary ||
+        candidate?.professionalSummary ||
+        ctx?.resume_summary
+    ),
+    projects: Array.isArray(ctx?.projects)
+      ? ctx.projects
+          .map((p) => (typeof p === 'string' ? p : p?.name || ''))
+          .filter(Boolean)
+          .slice(0, 5)
+      : Array.isArray(ctx?.candidate_projects)
+        ? ctx.candidate_projects.slice(0, 5)
+        : [],
+  };
+
+  return {
+    ...screeningData,
+    candidate_resume_url: viewableResumeUrl || null,
+    candidate_resume_file_name: resumeFileName,
+    candidate_resume_text: rawResumeText ? rawResumeText.slice(0, 18000) : null,
+    candidate_profile_snapshot: candidateProfileSnapshot,
   };
 }
 
@@ -612,6 +751,18 @@ export async function saveScheduledScreeningRecord({
     candidate_email: String(candidate.email || candidateEmailHint || sourceData?.candidate_email || '').toLowerCase(),
     candidate_name: ctx.candidate_name,
     candidate_phone: eligibility.e164Phone,
+    candidate_resume_url: String(
+      candidate.resumeUrl || candidate.resumeURL || sourceData?.candidate_resume_url || ''
+    ).trim() || null,
+    candidate_resume_file_name: String(
+      candidate.resumeFileName || candidate.fileName || sourceData?.candidate_resume_file_name || ''
+    ).trim() || null,
+    candidate_resume_text:
+      String(
+        candidate.resumeText || candidate.additionalText || sourceData?.candidate_resume_text || ''
+      )
+        .trim()
+        .slice(0, 18000) || null,
     job_id: String(jobId),
     job_title: ctx.job_title,
     company_name: ctx.company_name,
@@ -869,6 +1020,27 @@ async function dispatchOutboundSarvamCall({
       candidate_email: String(candidate.email || candidateEmailHint || existingScheduledData?.candidate_email || '').toLowerCase(),
       candidate_name: ctx.candidate_name,
       candidate_phone: eligibility.e164Phone,
+      candidate_resume_url: String(
+        activeCandidate.resumeUrl ||
+          activeCandidate.resumeURL ||
+          existingScheduledData?.candidate_resume_url ||
+          ''
+      ).trim() || null,
+      candidate_resume_file_name: String(
+        activeCandidate.resumeFileName ||
+          activeCandidate.fileName ||
+          existingScheduledData?.candidate_resume_file_name ||
+          ''
+      ).trim() || null,
+      candidate_resume_text:
+        String(
+          activeCandidate.resumeText ||
+            activeCandidate.additionalText ||
+            existingScheduledData?.candidate_resume_text ||
+            ''
+        )
+          .trim()
+          .slice(0, 18000) || null,
       job_id: jobId,
       job_title: ctx.job_title,
       company_name: ctx.company_name,
@@ -1755,9 +1927,10 @@ async function handleGetDetail(req, res, screeningId, forceSync = false) {
 
   const synced = await syncScreeningWithSarvamIfNeeded(db, docSnap, forceSync);
   const withShare = await ensureShareTokenForScreening(db, docSnap, synced);
+  const withResume = await enrichScreeningWithResumeData(db, withShare);
   return res.status(200).json({
     success: true,
-    screening: serializeScreeningForClient(withShare),
+    screening: serializeScreeningForClient(withResume),
   });
 }
 
@@ -1796,9 +1969,10 @@ async function handlePublicGetDetail(req, res, shareToken) {
   }
 
   const synced = await syncScreeningWithSarvamIfNeeded(db, matched.docSnap, false);
+  const withResume = await enrichScreeningWithResumeData(db, synced);
   return res.status(200).json({
     success: true,
-    screening: serializePublicSharedScreening(synced),
+    screening: serializePublicSharedScreening(withResume),
   });
 }
 

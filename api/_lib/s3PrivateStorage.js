@@ -217,3 +217,50 @@ export async function deletePrivateRecording(storageKey) {
   );
   return true;
 }
+
+export function extractOwnedS3KeyFromUrl(rawUrl, expectedBucket = '') {
+  const urlStr = String(rawUrl || '').trim();
+  if (!urlStr || !/^https?:\/\//i.test(urlStr)) return null;
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase();
+    const bucket = String(expectedBucket || '').trim().toLowerCase();
+    if (!bucket || !host.includes('amazonaws.com')) return null;
+
+    const cleanPath = parsed.pathname.replace(/^\/+/, '');
+    if (!cleanPath) return null;
+
+    if (host.startsWith(`${bucket}.s3`)) {
+      return decodeURIComponent(cleanPath);
+    }
+    if (cleanPath.toLowerCase().startsWith(`${bucket}/`)) {
+      return decodeURIComponent(cleanPath.slice(bucket.length + 1));
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveViewableDocumentUrl(rawUrl, { expiresInSeconds = 900 } = {}) {
+  const urlStr = String(rawUrl || '').trim();
+  if (!urlStr) return null;
+  const cfg = getPrivateS3Config();
+  if (!cfg.configured) return urlStr;
+
+  const ownedKey = extractOwnedS3KeyFromUrl(urlStr, cfg.bucket);
+  if (!ownedKey) return urlStr;
+
+  try {
+    const { client } = createS3Client();
+    const clampedExpiry = Math.min(3600, Math.max(60, Number(expiresInSeconds) || 900));
+    const command = new GetObjectCommand({
+      Bucket: cfg.bucket,
+      Key: ownedKey,
+      ResponseContentDisposition: 'inline',
+    });
+    return await getSignedUrl(client, command, { expiresIn: clampedExpiry });
+  } catch {
+    return urlStr;
+  }
+}

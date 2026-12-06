@@ -39,12 +39,17 @@ import {
   syncScreeningWithSarvamIfNeeded,
 } from '../api/_lib/screeningSync.js';
 import { canAccessRecord } from '../api/_lib/firebaseServer.js';
-import { parseWavMetadata } from '../api/_lib/s3PrivateStorage.js';
+import {
+  parseWavMetadata,
+  extractOwnedS3KeyFromUrl,
+  resolveViewableDocumentUrl,
+} from '../api/_lib/s3PrivateStorage.js';
 import {
   resolveOnStartScreeningDoc,
   locateScreeningForWebhook,
   locatePublicScreeningByToken,
   serializePublicSharedScreening,
+  enrichScreeningWithResumeData,
   executeRescheduleAction,
   executeDueScheduledScreenings,
   reconcileUnsignedAttemptWebhook,
@@ -1966,4 +1971,101 @@ test('Scenario 29: SARVAM_APP_VERSION=auto or unset resolves latest active deplo
       else process.env[k] = v;
     }
   }
+});
+
+test('Scenario 30: Report detail enrichment attaches candidate resume URL, text, and profile snapshot (including legacy screenings & shared view)', async () => {
+  assert.equal(
+    extractOwnedS3KeyFromUrl(
+      'https://interviewxpert-storage.s3.ap-south-1.amazonaws.com/resumes/1700_aaradhya%20cv.pdf',
+      'interviewxpert-storage'
+    ),
+    'resumes/1700_aaradhya cv.pdf'
+  );
+  assert.equal(
+    extractOwnedS3KeyFromUrl(
+      'https://res.cloudinary.com/demo/raw/upload/resume.pdf',
+      'interviewxpert-storage'
+    ),
+    null
+  );
+  assert.equal(
+    await resolveViewableDocumentUrl('https://res.cloudinary.com/demo/raw/upload/resume.pdf'),
+    'https://res.cloudinary.com/demo/raw/upload/resume.pdf'
+  );
+
+  const db = createInMemoryDb({
+    resumeDumpCandidates: {
+      cand_res_1: {
+        id: 'cand_res_1',
+        name: 'Aaradhya Pathak',
+        email: 'aaradhya@example.com',
+        phone: '+919511779317',
+        resumeUrl: 'https://res.cloudinary.com/demo/raw/upload/aaradhya_qc_cv.pdf',
+        resumeFileName: 'aaradhya_qc_cv.pdf',
+        resumeText: 'Quality Control Engineer with 3 years experience in ISO 9001 audits and CAPA.',
+        designation: 'QC Analyst',
+        currentCompanyName: 'Precision Labs',
+        currentCity: 'Pune',
+        qualificationBasic: 'B.E. Mechanical',
+        totalExperienceYears: 3,
+        totalExperienceMonths: 4,
+        skills: ['ISO 9001', 'Six Sigma', 'Root Cause Analysis'],
+      },
+    },
+  });
+
+  const legacyDoc = {
+    id: 'scr_1796523465538_1be4d342',
+    candidate_id: 'cand_res_1',
+    candidate_email: 'aaradhya@example.com',
+    candidate_name: 'Aaradhya Pathak',
+    candidate_phone: '+919511779317',
+    job_id: 'job_qc',
+    job_title: 'Quality Control Engineer',
+    sanitized_context_json: {
+      technical_skills: ['ISO 9001', 'Six Sigma'],
+      required_skills: ['ISO 9001'],
+      projects: [{ name: 'Line Defect Reduction' }],
+    },
+  };
+
+  const enriched = await enrichScreeningWithResumeData(db, legacyDoc);
+  assert.equal(
+    enriched.candidate_resume_url,
+    'https://res.cloudinary.com/demo/raw/upload/aaradhya_qc_cv.pdf'
+  );
+  assert.equal(enriched.candidate_resume_file_name, 'aaradhya_qc_cv.pdf');
+  assert.ok(enriched.candidate_resume_text.includes('ISO 9001 audits'));
+  assert.equal(enriched.candidate_profile_snapshot.current_role, 'QC Analyst');
+  assert.equal(enriched.candidate_profile_snapshot.current_company, 'Precision Labs');
+  assert.equal(enriched.candidate_profile_snapshot.current_city, 'Pune');
+  assert.equal(enriched.candidate_profile_snapshot.qualification, 'B.E. Mechanical');
+  assert.equal(enriched.candidate_profile_snapshot.total_experience_years, 3);
+  assert.deepEqual(enriched.candidate_profile_snapshot.projects, ['Line Defect Reduction']);
+
+  // Verify shared public serializer preserves candidate resume for Compare Resume on shared reports
+  const publicSerialized = serializePublicSharedScreening(enriched);
+  assert.equal(
+    publicSerialized.candidate_resume_url,
+    'https://res.cloudinary.com/demo/raw/upload/aaradhya_qc_cv.pdf'
+  );
+  assert.equal(publicSerialized.recruiter_decision, null);
+
+  // Structured education object { degree, institution, year } must flatten to a safe string (never raw object)
+  await db.collection('resumeDumpCandidates').doc('cand_obj_edu').set({
+    id: 'cand_obj_edu',
+    name: 'Aaradhya Object Edu',
+    email: 'obj@example.com',
+    education: { degree: 'B.Tech ME', institution: 'COEP', year: 2023 },
+  });
+  const enrichedObjEdu = await enrichScreeningWithResumeData(db, {
+    id: 'scr_obj_edu',
+    candidate_id: 'cand_obj_edu',
+    candidate_email: 'obj@example.com',
+  });
+  assert.equal(typeof enrichedObjEdu.candidate_profile_snapshot.qualification, 'string');
+  assert.equal(
+    enrichedObjEdu.candidate_profile_snapshot.qualification,
+    'B.Tech ME · COEP · (2023)'
+  );
 });

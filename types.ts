@@ -578,6 +578,21 @@ export interface AiScreeningRecord {
     required_experience?: string;
     job_location?: string;
   } | null;
+  candidate_resume_url?: string | null;
+  candidate_resume_file_name?: string | null;
+  candidate_resume_text?: string | null;
+  candidate_profile_snapshot?: {
+    current_role?: string | null;
+    current_company?: string | null;
+    current_city?: string | null;
+    qualification?: string | null;
+    total_experience_years?: number | string | null;
+    total_experience_months?: number | string | null;
+    is_fresher?: boolean;
+    skills?: string[];
+    resume_summary?: string | null;
+    projects?: string[];
+  } | null;
   created_at?: any;
   updated_at?: any;
   created_at_ms?: number;

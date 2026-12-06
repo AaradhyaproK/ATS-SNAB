@@ -12,6 +12,7 @@ import {
   Clock,
   Copy,
   Download,
+  ExternalLink,
   FileText,
   HelpCircle,
   Languages,
@@ -35,6 +36,7 @@ import {
   Target,
   User,
   Volume2,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -94,6 +96,56 @@ function formatBytes(bytes?: number | null): string {
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   if (n >= 1024) return `${Math.round(n / 1024)} KB`;
   return `${n} B`;
+}
+
+function isDocxFile(url?: string | null, fileName?: string | null): boolean {
+  const lowerUrl = String(url || '').toLowerCase();
+  const lowerName = String(fileName || '').toLowerCase();
+  return (
+    lowerUrl.includes('.docx') ||
+    lowerUrl.includes('.doc') ||
+    lowerUrl.includes('/docx') ||
+    lowerUrl.includes('/doc') ||
+    lowerName.endsWith('.docx') ||
+    lowerName.endsWith('.doc')
+  );
+}
+
+function getResumeViewUrl(url?: string | null, fileName?: string | null): string {
+  if (!url) return '';
+  if (url.startsWith('data:')) return url;
+  if (isDocxFile(url, fileName)) {
+    return `https://docs.google.com/gview?url=${encodeURIComponent(url)}&embedded=true`;
+  }
+  return url;
+}
+
+function formatProfileFieldText(val: any): string {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) {
+    return val.map((item) => formatProfileFieldText(item)).filter(Boolean).join('; ');
+  }
+  if (typeof val === 'object') {
+    const primary = val.degree || val.qualification || val.name || val.title || val.label || '';
+    const secondary = val.institution || val.college || val.university || val.company || '';
+    const tertiary = val.year || val.passingYear || '';
+    const structured = [
+      String(primary || '').trim(),
+      String(secondary || '').trim(),
+      tertiary ? `(${String(tertiary).trim()})` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    if (structured) return structured;
+    return Object.values(val)
+      .filter((v) => typeof v === 'string' || typeof v === 'number')
+      .map((v) => String(v).trim())
+      .filter(Boolean)
+      .join(' · ');
+  }
+  return '';
 }
 
 function getScoreTone(score: number, evaluated: boolean) {
@@ -414,6 +466,30 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
   const [transcriptSearch, setTranscriptSearch] = useState<string>('');
   const [speakerFilter, setSpeakerFilter] = useState<'all' | 'candidate' | 'ai'>('all');
   const [rescheduleOpen, setRescheduleOpen] = useState<boolean>(false);
+
+  // Resume viewer & side-by-side compare mode (parity with Video Interview Report)
+  const resumeDialogRef = useRef<HTMLDialogElement | null>(null);
+  const resumeDialogTitleId = useId();
+  const pressedOutsideResumeRef = useRef<boolean>(false);
+  const [isResumeModalOpen, setIsResumeModalOpen] = useState<boolean>(false);
+  const [isCompareMode, setIsCompareMode] = useState<boolean>(false);
+  const [resumeViewTab, setResumeViewTab] = useState<'document' | 'text'>('document');
+
+  useEffect(() => {
+    const dialog = resumeDialogRef.current;
+    if (!dialog) return;
+    if (isResumeModalOpen) {
+      if (!dialog.open) dialog.showModal();
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [isResumeModalOpen]);
+
+  useEffect(() => {
+    const rawUrl = String(screening?.candidate_resume_url || '').trim();
+    const hasFile = Boolean(rawUrl && !rawUrl.startsWith('data:text/plain'));
+    setResumeViewTab(hasFile ? 'document' : 'text');
+  }, [screening?.id, screening?.candidate_resume_url]);
 
   const loadScreening = useCallback(async () => {
     if (isSharedView) {
@@ -832,17 +908,37 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
   const structured = screening.structured_summary_json;
   const scorecard = screening.scorecard_json;
   const resolvedCallLanguage = (() => {
-    const det = String(screening.detected_language || '').trim();
-    if (det && det.toLowerCase() !== 'unknown' && det.toLowerCase() !== 'auto') return det;
-    const ext = String(extracted?.preferred_language || '').trim();
-    if (ext && ext.toLowerCase() !== 'auto') return ext;
-    return screening.language === 'Auto' ? 'Multilingual (Auto)' : screening.language;
+    const usable = (val?: string | null) => {
+      const s = String(val || '').trim();
+      return s && !['unknown', 'auto', 'n/a', 'null', 'undefined'].includes(s.toLowerCase()) ? s : '';
+    };
+    const turnLang = transcriptTurns.find((t) => usable(t.language))?.language;
+    return (
+      usable(screening.detected_language) ||
+      usable(extracted?.preferred_language) ||
+      usable(turnLang) ||
+      usable(screening.language) ||
+      'Multilingual (Auto)'
+    );
   })();
   const candidateTurnsCount = transcriptTurns.filter((t) => t.speaker === 'candidate').length;
   const aiTurnsCount = transcriptTurns.filter((t) => t.speaker === 'ai').length;
   const showEnglishTranslations =
     screening.language !== 'English' ||
     transcriptTurns.some((t) => t.english_translation && t.english_translation !== t.original_text);
+
+  const rawResumeUrl = String(screening.candidate_resume_url || '').trim();
+  const hasViewableResumeUrl = Boolean(rawResumeUrl && !rawResumeUrl.startsWith('data:text/plain'));
+  const hasResumeText = Boolean(screening.candidate_resume_text?.trim());
+  const resumeProfile = screening.candidate_profile_snapshot;
+  const hasResumeData = Boolean(
+    hasViewableResumeUrl ||
+      hasResumeText ||
+      resumeProfile ||
+      screening.context_summary
+  );
+  const resumeIsDocx = isDocxFile(rawResumeUrl, screening.candidate_resume_file_name);
+  const viewableResumeUrl = getResumeViewUrl(rawResumeUrl, screening.candidate_resume_file_name);
 
   return (
     <div className="min-h-screen bg-[#F8F9F5] dark:bg-[#0a0a0c] text-[#111215] dark:text-white antialiased selection:bg-[#D4F82C] selection:text-[#111215] transition-colors">
@@ -863,8 +959,12 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
       `}</style>
 
       {/* Top Sticky Utility Navbar */}
-      <header className="sticky top-0 z-30 bg-[#F8F9F5]/92 dark:bg-[#0a0a0c]/92 backdrop-blur-xl border-b border-[#E4E7DC] dark:border-white/10 px-4 sm:px-8 lg:px-12 py-3 print:hidden">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+      <header className="sticky top-0 z-30 bg-[#F8F9F5]/92 dark:bg-[#0a0a0c]/92 backdrop-blur-xl border-b border-[#E4E7DC] dark:border-white/10 px-4 sm:px-8 lg:px-10 py-3 print:hidden">
+        <div
+          className={`mx-auto flex flex-wrap items-center justify-between gap-3 ${
+            isCompareMode && hasResumeData ? 'max-w-[1680px]' : 'max-w-7xl'
+          }`}
+        >
           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             {!isSharedView && (
               <Link
@@ -937,7 +1037,18 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-8 lg:px-12 py-6 sm:py-8 space-y-6">
+      <main
+        className={`mx-auto px-4 sm:px-8 lg:px-10 py-6 sm:py-8 transition-all duration-300 ${
+          isCompareMode && hasResumeData
+            ? 'max-w-[1680px] flex flex-col xl:flex-row gap-6 items-start'
+            : 'max-w-7xl space-y-6'
+        }`}
+      >
+        <div
+          className={`space-y-6 w-full min-w-0 ${
+            isCompareMode && hasResumeData ? 'xl:w-1/2 xl:flex-1' : ''
+          }`}
+        >
         {/* Print Letterhead */}
         <div className="hidden print:flex items-center justify-between border-b-2 border-black pb-3">
           <div>
@@ -1102,58 +1213,69 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
             </div>
           )}
 
-          {/* 12-Col Hero Body */}
-          <div className="relative z-10 grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-            <div className="lg:col-span-8 flex flex-col justify-between gap-5">
-              <div className="flex items-start sm:items-center gap-4">
+          {/* Top Row: Candidate Info & Actions + Overall Score Ring */}
+          <div className="relative z-10 grid grid-cols-1 md:grid-cols-12 gap-6 items-stretch">
+            <div className="md:col-span-8 flex flex-col justify-between gap-4 min-w-0">
+              <div className="flex items-start gap-4">
                 <div className="size-16 sm:size-20 rounded-2xl bg-[#D4F82C] text-[#111215] border-2 border-[#111215] flex items-center justify-center font-black text-2xl sm:text-3xl font-mono shrink-0">
                   {candInitials}
                 </div>
 
-                <div className="min-w-0 flex-1 space-y-2">
-                  <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-[#111215] dark:text-white break-words">
-                    {screening.candidate_name}
-                  </h1>
+                <div className="min-w-0 flex-1 space-y-2.5">
+                  <div>
+                    <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-[#111215] dark:text-white break-words">
+                      {screening.candidate_name}
+                    </h1>
 
-                  <p className="text-sm sm:text-base font-bold text-[#383A33] dark:text-gray-200 flex flex-wrap items-center gap-2">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Briefcase size={15} className="text-emerald-700 dark:text-emerald-400" />
-                      {screening.job_title}
-                    </span>
-                    {screening.company_name && (
-                      <span className="inline-flex items-center gap-1.5 text-[#575A51] dark:text-gray-300 font-semibold">
-                        <Building2 size={14} />
-                        {screening.company_name}
+                    <p className="text-sm sm:text-base font-bold text-[#383A33] dark:text-gray-200 flex flex-wrap items-center gap-x-3 gap-y-1 mt-1">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Briefcase size={15} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                        <span>{screening.job_title}</span>
                       </span>
-                    )}
-                  </p>
+                      {screening.company_name && (
+                        <span className="inline-flex items-center gap-1.5 text-[#575A51] dark:text-gray-300 font-semibold">
+                          <Building2 size={14} className="shrink-0" />
+                          <span>{screening.company_name}</span>
+                        </span>
+                      )}
+                    </p>
+                  </div>
 
                   <div className="flex flex-wrap items-center gap-2 text-xs text-[#383A33] dark:text-gray-200">
                     {screening.candidate_email && (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#F8F9F5] dark:bg-white/5 border border-[#E4E7DC] dark:border-white/10 font-medium">
-                        <Mail size={12} /> {screening.candidate_email}
+                        <Mail size={12} className="shrink-0" />
+                        <span className="truncate max-w-[230px]">{screening.candidate_email}</span>
                       </span>
                     )}
                     {screening.candidate_phone && (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#F8F9F5] dark:bg-white/5 border border-[#E4E7DC] dark:border-white/10 font-mono font-semibold">
-                        <Phone size={12} /> {screening.candidate_phone}
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#F8F9F5] dark:bg-white/5 border border-[#E4E7DC] dark:border-white/10 font-mono font-semibold whitespace-nowrap">
+                        <Phone size={12} className="shrink-0" /> {screening.candidate_phone}
                       </span>
                     )}
-                    {(extracted?.current_location || screening.context_summary?.job_location) && (
+                    {(extracted?.current_location ||
+                      formatProfileFieldText(resumeProfile?.current_city) ||
+                      screening.context_summary?.job_location) && (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#F8F9F5] dark:bg-white/5 border border-[#E4E7DC] dark:border-white/10 font-semibold">
-                        <MapPin size={12} />{' '}
-                        {extracted?.current_location || screening.context_summary?.job_location}
+                        <MapPin size={12} className="shrink-0" />{' '}
+                        <span>
+                          {formatProfileFieldText(
+                            extracted?.current_location ||
+                              resumeProfile?.current_city ||
+                              screening.context_summary?.job_location
+                          )}
+                        </span>
                       </span>
                     )}
                     <span
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border font-semibold ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border font-semibold whitespace-nowrap ${
                         screening.consent_status === 'declined' ||
                         screening.consent_status === 'revoked'
                           ? 'bg-rose-50 dark:bg-rose-500/10 border-rose-200 dark:border-rose-500/25 text-rose-900 dark:text-rose-300'
                           : 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/25 text-emerald-900 dark:text-emerald-300'
                       }`}
                     >
-                      <ShieldCheck size={12} /> Consent:{' '}
+                      <ShieldCheck size={12} className="shrink-0" /> Consent:{' '}
                       {screening.consent_status === 'granted'
                         ? 'Granted'
                         : screening.consent_status === 'declined' ||
@@ -1162,69 +1284,104 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
                           : 'Verbal (On Call)'}
                     </span>
                   </div>
-                </div>
-              </div>
 
-              {/* 4 Compact Telemetry Metrics */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
-                    Call Duration
-                  </div>
-                  <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
-                    <Clock size={15} className="text-emerald-700 dark:text-emerald-400" />
-                    <span>{formatDuration(screening.call_duration)}</span>
-                  </div>
-                  <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5 truncate">
-                    {formatDateTime(screening.call_started_at || screening.created_at_ms || screening.created_at)}
-                  </div>
-                </div>
+                  {hasResumeData && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 print:hidden">
+                      <button
+                        type="button"
+                        onClick={() => setIsResumeModalOpen(true)}
+                        title="View Resume Document"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 text-xs font-extrabold cursor-pointer transition-colors whitespace-nowrap"
+                      >
+                        <FileText size={13} className="shrink-0" />
+                        <span>
+                          {hasViewableResumeUrl
+                            ? `View Resume ${resumeIsDocx ? '(Word)' : '(PDF)'}`
+                            : 'View Resume Text'}
+                        </span>
+                      </button>
 
-                <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
-                    Questions Answered
-                  </div>
-                  <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
-                    <Target size={15} className="text-emerald-700 dark:text-emerald-400" />
-                    <span>
-                      {answeredCount} / {Math.max(qaPairs.length, screening.questions_json?.length || 0)}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
-                    Personalized AI prompts
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
-                    Dialogue Turns
-                  </div>
-                  <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
-                    <MessageSquare size={15} className="text-emerald-700 dark:text-emerald-400" />
-                    <span>{transcriptTurns.length}</span>
-                  </div>
-                  <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
-                    {candidateTurnsCount} candidate · {aiTurnsCount} AI
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
-                    Call Language
-                  </div>
-                  <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
-                    <Languages size={15} className="text-emerald-700 dark:text-emerald-400" />
-                    <span>{resolvedCallLanguage}</span>
-                  </div>
-                  <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5 truncate">
-                    Verified AI Voice Screen
-                  </div>
+                      <button
+                        type="button"
+                        onClick={() => setIsCompareMode((v) => !v)}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all border cursor-pointer shadow-xs whitespace-nowrap ${
+                          isCompareMode
+                            ? 'bg-[#111215] text-[#D4F82C] border-[#111215] dark:bg-[#D4F82C] dark:text-[#111215] dark:border-[#D4F82C]'
+                            : 'bg-white hover:bg-[#F0F2EB] text-[#111215] border-[#E4E7DC] dark:bg-white/[0.04] dark:hover:bg-white/[0.08] dark:text-white dark:border-white/10'
+                        }`}
+                      >
+                        <FileText size={13} className="shrink-0" />
+                        <span>{isCompareMode ? 'Exit Compare' : 'Compare Resume'}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
-            <div className="lg:col-span-4">
+            <div className="md:col-span-4">
               <OverallScoreRing scorecard={scorecard} callStatus={screening.call_status} />
+            </div>
+          </div>
+
+          {/* Bottom Full-Width 4 Telemetry Metrics Strip (2x2 in Compare Mode, 4-col in Full View) */}
+          <div
+            className={`relative z-10 grid gap-3 pt-4 border-t border-[#E4E7DC] dark:border-white/10 ${
+              isCompareMode && hasResumeData ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'
+            }`}
+          >
+            <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
+                Call Duration
+              </div>
+              <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
+                <Clock size={15} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                <span className="tabular-nums">{formatDuration(screening.call_duration)}</span>
+              </div>
+              <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5 truncate">
+                {formatDateTime(screening.call_started_at || screening.created_at_ms || screening.created_at)}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
+                Questions Answered
+              </div>
+              <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
+                <Target size={15} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                <span className="tabular-nums">
+                  {answeredCount} / {Math.max(qaPairs.length, screening.questions_json?.length || 0)}
+                </span>
+              </div>
+              <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
+                Personalized AI prompts
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
+                Dialogue Turns
+              </div>
+              <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5">
+                <MessageSquare size={15} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                <span className="tabular-nums">{transcriptTurns.length}</span>
+              </div>
+              <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
+                {candidateTurnsCount} candidate · {aiTurnsCount} AI
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
+                Call Language
+              </div>
+              <div className="text-lg font-black text-[#111215] dark:text-white mt-0.5 flex items-center gap-1.5 min-w-0">
+                <Languages size={15} className="text-emerald-700 dark:text-emerald-400 shrink-0" />
+                <span className="truncate">{resolvedCallLanguage}</span>
+              </div>
+              <div className="text-[11px] text-[#575A51] dark:text-gray-400 mt-0.5">
+                Verified AI Voice Screen
+              </div>
             </div>
           </div>
         </section>
@@ -1255,7 +1412,13 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
           </div>
 
           {scorecard && scorecard.dimensions && scorecard.dimensions.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div
+              className={`grid gap-4 ${
+                isCompareMode && hasResumeData
+                  ? 'grid-cols-1 sm:grid-cols-2'
+                  : 'grid-cols-1 md:grid-cols-2 lg:grid-cols-3'
+              }`}
+            >
               {scorecard.dimensions.map((dimension) => (
                 <DimensionScoreCard key={dimension.key} dimension={dimension} />
               ))}
@@ -1284,11 +1447,17 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
         </section>
 
         {/* 3. AI SUMMARY & RESUME VS JD ALIGNMENT MATRIX */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div
+          className={`grid gap-6 ${
+            isCompareMode && hasResumeData ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-12'
+          }`}
+        >
           {/* AI Executive Summary */}
           <section
             aria-labelledby="ai-brief-heading"
-            className="lg:col-span-7 rounded-3xl bg-white dark:bg-[#111114] border border-[#E4E7DC] dark:border-white/10 p-5 sm:p-7 space-y-5 shadow-[0_12px_30px_rgba(0,0,0,0.02)]"
+            className={`${
+              isCompareMode && hasResumeData ? '' : 'lg:col-span-7'
+            } rounded-3xl bg-white dark:bg-[#111114] border border-[#E4E7DC] dark:border-white/10 p-5 sm:p-7 space-y-5 shadow-[0_12px_30px_rgba(0,0,0,0.02)]`}
           >
             <h2
               id="ai-brief-heading"
@@ -1377,7 +1546,9 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
           {/* Resume vs. JD Skill Cross-Check */}
           <section
             aria-labelledby="resume-jd-heading"
-            className="lg:col-span-5 rounded-3xl bg-white dark:bg-[#111114] border border-[#E4E7DC] dark:border-white/10 p-5 sm:p-7 space-y-4 shadow-[0_12px_30px_rgba(0,0,0,0.02)]"
+            className={`${
+              isCompareMode && hasResumeData ? '' : 'lg:col-span-5'
+            } rounded-3xl bg-white dark:bg-[#111114] border border-[#E4E7DC] dark:border-white/10 p-5 sm:p-7 space-y-4 shadow-[0_12px_30px_rgba(0,0,0,0.02)]`}
           >
             <div className="flex items-center justify-between gap-2">
               <h2
@@ -1673,7 +1844,13 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
           </div>
 
           {extracted && (
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div
+              className={`grid gap-3 text-xs ${
+                isCompareMode && hasResumeData
+                  ? 'grid-cols-2 sm:grid-cols-2'
+                  : 'grid-cols-2 sm:grid-cols-4'
+              }`}
+            >
               {[
                 ['Notice Period', extracted.notice_period],
                 ['Current Location', extracted.current_location],
@@ -1700,7 +1877,11 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
           )}
 
           {qaPairs.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+            <div
+              className={`grid gap-3.5 ${
+                isCompareMode && hasResumeData ? 'grid-cols-1' : 'grid-cols-1 md:grid-cols-2'
+              }`}
+            >
               {qaPairs.map((pair, idx) => {
                 const matchedPrompt = screening.questions_json?.[idx];
                 return (
@@ -1862,7 +2043,256 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
               </div>
             )}
           </section>
+        </div>
+
+        {/* Sticky Side-by-Side Resume Comparison Panel (matches Video Interview Report) */}
+        {isCompareMode && hasResumeData && (
+          <aside
+            aria-label="Candidate Resume Comparison"
+            className="w-full xl:w-1/2 xl:sticky xl:top-20 h-[82vh] xl:h-[calc(100vh-6.5rem)] rounded-3xl border border-[#E4E7DC] dark:border-white/10 shadow-[0_12px_40px_rgba(0,0,0,0.08)] dark:shadow-[0_12px_40px_rgba(0,0,0,0.5)] bg-white dark:bg-[#111114] overflow-hidden flex flex-col print:hidden"
+          >
+            <div className="flex flex-wrap justify-between items-center p-3.5 px-5 border-b border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03] gap-2">
+              <div className="min-w-0">
+                <h2 className="font-bold text-sm text-[#111215] dark:text-white flex items-center gap-2">
+                  <FileText size={16} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span className="truncate">
+                    {hasViewableResumeUrl
+                      ? `Original Resume ${resumeIsDocx ? '(Word)' : '(PDF)'}`
+                      : 'Parsed Resume'}
+                  </span>
+                </h2>
+                {screening.candidate_resume_file_name && (
+                  <p className="text-[11px] font-mono text-[#575A51] dark:text-gray-400 truncate max-w-[280px]">
+                    {screening.candidate_resume_file_name}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                {hasViewableResumeUrl && hasResumeText && (
+                  <div className="inline-flex rounded-xl border border-[#E4E7DC] dark:border-white/10 bg-white dark:bg-white/5 p-0.5 text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setResumeViewTab('document')}
+                      className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
+                        resumeViewTab === 'document'
+                          ? 'bg-[#111215] text-[#D4F82C] dark:bg-[#D4F82C] dark:text-[#111215]'
+                          : 'text-[#575A51] dark:text-gray-300'
+                      }`}
+                    >
+                      Document
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setResumeViewTab('text')}
+                      className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
+                        resumeViewTab === 'text'
+                          ? 'bg-[#111215] text-[#D4F82C] dark:bg-[#D4F82C] dark:text-[#111215]'
+                          : 'text-[#575A51] dark:text-gray-300'
+                      }`}
+                    >
+                      Extracted Text
+                    </button>
+                  </div>
+                )}
+
+                {hasViewableResumeUrl && (
+                  <a
+                    href={rawResumeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-xs flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 font-bold px-3 py-1.5 bg-emerald-50 dark:bg-emerald-500/10 rounded-xl border border-emerald-200 dark:border-emerald-500/25"
+                  >
+                    <ExternalLink size={12} />
+                    <span>Open Full</span>
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setIsCompareMode(false)}
+                  title="Exit Compare Mode"
+                  className="px-3 py-1.5 flex items-center gap-1 rounded-xl bg-rose-50 hover:bg-rose-100 dark:bg-rose-500/10 dark:hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-bold transition-colors border border-rose-200 dark:border-rose-500/25 cursor-pointer"
+                >
+                  <X size={13} />
+                  <span>Exit</span>
+                </button>
+              </div>
+            </div>
+
+            {hasViewableResumeUrl && resumeViewTab === 'document' ? (
+              <div className="flex-1 w-full bg-[#0a0a0a] relative">
+                <div className="absolute inset-0 flex flex-col items-center justify-center z-0 text-white/50">
+                  <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-[#D4F82C] mb-3" />
+                  <span className="text-xs font-semibold">Loading document...</span>
+                </div>
+                <iframe
+                  src={viewableResumeUrl}
+                  title={`Resume Compare — ${screening.candidate_name}`}
+                  className="absolute inset-0 w-full h-full border-none z-10 bg-white"
+                />
+              </div>
+            ) : (
+              <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+                <div className="rounded-2xl border border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.02] p-4">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400 mb-2">
+                    Extracted Resume Text
+                  </div>
+                  <pre className="whitespace-pre-wrap font-sans text-xs sm:text-sm leading-relaxed text-[#111215] dark:text-gray-200">
+                    {screening.candidate_resume_text ||
+                      formatProfileFieldText(resumeProfile?.resume_summary) ||
+                      'Original resume text is not stored on this candidate profile.'}
+                  </pre>
+                </div>
+              </div>
+            )}
+          </aside>
+        )}
       </main>
+
+      {/* Native <dialog> Modal for Viewing Resume Document (accessible + light-dismiss) */}
+      <dialog
+        ref={resumeDialogRef}
+        aria-labelledby={resumeDialogTitleId}
+        {...({ closedby: 'any' } as any)}
+        onCancel={(e) => {
+          e.preventDefault();
+          setIsResumeModalOpen(false);
+        }}
+        onPointerDown={(e) => {
+          const dialog = resumeDialogRef.current;
+          if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+          const r = dialog.getBoundingClientRect();
+          pressedOutsideResumeRef.current =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        }}
+        onPointerUp={(e) => {
+          const dialog = resumeDialogRef.current;
+          if (!dialog || 'closedBy' in HTMLDialogElement.prototype) return;
+          const r = dialog.getBoundingClientRect();
+          const releasedOutside =
+            e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+          if (pressedOutsideResumeRef.current && releasedOutside) {
+            setIsResumeModalOpen(false);
+          }
+          pressedOutsideResumeRef.current = false;
+        }}
+        style={{ overscrollBehavior: 'contain' }}
+        className="m-auto w-full max-w-4xl max-h-[88vh] rounded-3xl border border-[#E4E7DC] dark:border-white/15 bg-white dark:bg-[#111114] text-[#111215] dark:text-white p-0 shadow-2xl overflow-hidden backdrop:bg-black/65 backdrop:backdrop-blur-xs"
+      >
+        <div className="flex flex-col max-h-[88vh]">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4 border-b border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03]">
+            <div className="min-w-0">
+              <h1 id={resumeDialogTitleId} className="font-black text-base sm:text-lg flex items-center gap-2">
+                <FileText size={18} className="text-emerald-700 dark:text-[#D4F82C] shrink-0" />
+                <span>
+                  {hasViewableResumeUrl
+                    ? `${screening.candidate_name} — Resume ${resumeIsDocx ? '(Word)' : '(PDF)'}`
+                    : `${screening.candidate_name} — Resume`}
+                </span>
+              </h1>
+              {screening.candidate_resume_file_name && (
+                <p className="text-xs font-mono text-[#575A51] dark:text-gray-400 truncate mt-0.5">
+                  {screening.candidate_resume_file_name}
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
+              {hasViewableResumeUrl && hasResumeText && (
+                <div className="inline-flex rounded-xl border border-[#E4E7DC] dark:border-white/10 bg-white dark:bg-white/5 p-0.5 text-xs font-bold">
+                  <button
+                    type="button"
+                    onClick={() => setResumeViewTab('document')}
+                    className={`px-3 py-1 rounded-lg cursor-pointer transition-colors ${
+                      resumeViewTab === 'document'
+                        ? 'bg-[#111215] text-[#D4F82C] dark:bg-[#D4F82C] dark:text-[#111215]'
+                        : 'text-[#575A51] dark:text-gray-300'
+                    }`}
+                  >
+                    Document
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResumeViewTab('text')}
+                    className={`px-3 py-1 rounded-lg cursor-pointer transition-colors ${
+                      resumeViewTab === 'text'
+                        ? 'bg-[#111215] text-[#D4F82C] dark:bg-[#D4F82C] dark:text-[#111215]'
+                        : 'text-[#575A51] dark:text-gray-300'
+                    }`}
+                  >
+                    Extracted Text
+                  </button>
+                </div>
+              )}
+
+              {!isCompareMode && hasResumeData && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsResumeModalOpen(false);
+                    setIsCompareMode(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#111215] dark:bg-white text-[#D4F82C] dark:text-[#111215] text-xs font-extrabold cursor-pointer"
+                >
+                  <FileText size={12} />
+                  <span>Compare Side-by-Side</span>
+                </button>
+              )}
+
+              {hasViewableResumeUrl && (
+                <a
+                  href={rawResumeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30 hover:bg-emerald-100"
+                >
+                  <ExternalLink size={12} />
+                  <span>Open Full</span>
+                </a>
+              )}
+
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setIsResumeModalOpen(false)}
+                aria-label="Close resume modal"
+                className="size-8 rounded-full bg-black/5 dark:bg-white/10 text-[#575A51] dark:text-gray-300 hover:text-[#111215] dark:hover:text-white flex items-center justify-center cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-5 sm:p-6 overflow-y-auto space-y-4">
+            {hasViewableResumeUrl && resumeViewTab === 'document' ? (
+              <div className="w-full h-[68vh] rounded-2xl overflow-hidden border border-[#E4E7DC] dark:border-white/10 bg-[#0a0a0a] relative">
+                <div className="absolute inset-0 flex flex-col items-center justify-center z-0 text-white/50">
+                  <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-[#D4F82C] mb-3" />
+                  <span className="text-xs font-semibold">Loading document...</span>
+                </div>
+                <iframe
+                  src={viewableResumeUrl}
+                  title={`Candidate Resume — ${screening.candidate_name}`}
+                  className="w-full h-full border-none absolute inset-0 z-10 bg-white"
+                />
+              </div>
+            ) : (
+              <div className="rounded-2xl border border-[#E4E7DC] dark:border-white/10 bg-[#F8F9F5] dark:bg-white/[0.03] p-4 space-y-2">
+                <h2 className="font-bold text-sm flex items-center gap-2">
+                  <FileText size={16} className="text-emerald-600 dark:text-emerald-400" />
+                  <span>Extracted Resume Content</span>
+                </h2>
+                <pre className="whitespace-pre-wrap font-sans text-xs sm:text-sm leading-relaxed text-[#111215] dark:text-gray-200 max-h-[60vh] overflow-y-auto">
+                  {screening.candidate_resume_text ||
+                    formatProfileFieldText(resumeProfile?.resume_summary) ||
+                    'No resume text is stored on this candidate profile.'}
+                </pre>
+              </div>
+            )}
+          </div>
+        </div>
+      </dialog>
 
       {!isSharedView && (
         <RescheduleScreeningDialog
