@@ -337,8 +337,9 @@ export async function recordDocumentedAiConsent(params: {
   });
 }
 
-export async function getAiScreeningUsage() {
-  return apiRequest<AiScreeningUsageResponse>('/api/ai-screening/usage');
+export async function getAiScreeningUsage(forceRefresh = false) {
+  const qs = forceRefresh ? '?refresh=1' : '';
+  return apiRequest<AiScreeningUsageResponse>(`/api/ai-screening/usage${qs}`);
 }
 
 export async function updateAiScreeningSettings(payload: Partial<AiScreeningTeamSettings>) {

@@ -55,6 +55,14 @@ import {
   reconcileUnsignedAttemptWebhook,
   saveScheduledScreeningRecord,
 } from '../api/ai-screening.js';
+import {
+  buildInboundDocId,
+  handleInboundOnStartFallback,
+  ingestRecentInboundSarvamAttempts,
+  parseSarvamDatetimeMs,
+  upsertInboundScreeningFromSarvamPayload,
+} from '../api/_lib/inboundScreening.js';
+import { normalizeSarvamAttemptId as normSarvamAttemptId } from '../api/_lib/sarvamClient.js';
 
 function createMockWavBuffer(durationSec = 2, channels = 2, sampleRate = 16000) {
   const bitsPerSample = 16;
@@ -2068,4 +2076,263 @@ test('Scenario 30: Report detail enrichment attaches candidate resume URL, text,
     enrichedObjEdu.candidate_profile_snapshot.qualification,
     'B.Tech ME · COEP · (2023)'
   );
+});
+
+
+test('Scenario 31: Inbound on-start distinguishes new callers vs DB candidates without NO_JOB_ID collision', async () => {
+  assert.equal(normSarvamAttemptId('NO_JOB_ID'), null);
+  assert.equal(normSarvamAttemptId('att_real_99'), 'att_real_99');
+
+  const utcMs = parseSarvamDatetimeMs('2026-12-06T07:30:23');
+  assert.equal(new Date(utcMs).toISOString(), '2026-12-06T07:30:23.000Z');
+
+  const nowMs = Date.now();
+  const db = createInMemoryDb({
+    ai_screenings: {
+      scr_old_outbound: {
+        id: 'scr_old_outbound',
+        call_direction: 'outbound',
+        candidate_id: 'cand_aaradhya',
+        candidate_name: 'Aaradhya Pathak',
+        candidate_phone: '+919511779317',
+        job_id: 'job_fe_1',
+        job_title: 'Frontend Engineer',
+        call_status: 'completed',
+        team_id: 'team_rec_1',
+        recruiter_id: 'rec_1',
+        questions_json: [{ id: 'q1', category: 'core_skills', question: 'Tell me about your React work?' }],
+        created_at_ms: nowMs - 10 * 60_000,
+      },
+    },
+    resumeDumpCandidates: {
+      cand_aaradhya: {
+        id: 'cand_aaradhya',
+        name: 'Aaradhya Pathak',
+        email: 'aaradhya@example.com',
+        phone: '+919511779317',
+        jobId: 'job_fe_1',
+        teamId: 'team_rec_1',
+        recruiterUID: 'rec_1',
+        skills: ['React', 'TypeScript', 'Next.js'],
+        experienceYears: 3,
+      },
+    },
+    jobs: {
+      job_fe_1: {
+        id: 'job_fe_1',
+        title: 'Frontend Engineer',
+        companyName: 'InterviewXpert',
+        requiredSkills: ['React', 'TypeScript'],
+        location: 'Nashik',
+      },
+    },
+  });
+
+  // 1. Unknown/new caller phone on inbound line -> does NOT 404; returns new_caller intake context
+  const newOnStartBody = {
+    channel_direction: 'inbound',
+    attempt_id: 'NO_JOB_ID',
+    interaction_id: '20261206/inb-new-caller-1',
+    user_contact: '+919988776655',
+    bot_contact_identifier: '+918064265512',
+    app_version: 6,
+  };
+  const resolvedNew = await resolveOnStartScreeningDoc(db, newOnStartBody, {});
+  assert.equal(resolvedNew, null);
+
+  const inboundNewRes = await handleInboundOnStartFallback({
+    db,
+    body: newOnStartBody,
+    query: {},
+  });
+  assert.equal(inboundNewRes.success, true);
+  assert.equal(inboundNewRes.callDirection, 'inbound');
+  assert.equal(inboundNewRes.isNewCaller, true);
+  assert.equal(inboundNewRes.callerKnown, false);
+  assert.equal(inboundNewRes.agentVariables.is_new_caller, 'true');
+  assert.equal(inboundNewRes.agentVariables.caller_known, 'false');
+  assert.equal(inboundNewRes.agentVariables.user_name, '');
+
+  const newDocId = buildInboundDocId('20261206/inb-new-caller-1');
+  const savedNewSnap = await db.collection('ai_screenings').doc(newDocId).get();
+  assert.equal(savedNewSnap.exists, true);
+  assert.equal(savedNewSnap.data().call_direction, 'inbound');
+  assert.equal(savedNewSnap.data().is_new_caller, true);
+  assert.equal(savedNewSnap.data().sarvam_attempt_id, null);
+
+  // 2. Existing candidate in DB calls inbound -> routes to their assigned screening & creates separate inbound record
+  const knownOnStartBody = {
+    channel_direction: 'inbound',
+    attempt_id: 'NO_JOB_ID',
+    interaction_id: '20261206/inb-known-caller-2',
+    user_contact: '+919511779317',
+    app_version: 6,
+  };
+  const resolvedKnown = await resolveOnStartScreeningDoc(db, knownOnStartBody, {});
+  assert.equal(resolvedKnown, null, 'Inbound call must not hijack old completed outbound screening doc');
+
+  const inboundKnownRes = await handleInboundOnStartFallback({
+    db,
+    body: knownOnStartBody,
+    query: {},
+  });
+  assert.equal(inboundKnownRes.success, true);
+  assert.equal(inboundKnownRes.isNewCaller, false);
+  assert.equal(inboundKnownRes.callerKnown, true);
+  assert.equal(inboundKnownRes.agentVariables.is_new_caller, 'false');
+  assert.equal(inboundKnownRes.agentVariables.caller_known, 'true');
+  assert.equal(inboundKnownRes.agentVariables.candidate_name, 'Aaradhya');
+  assert.equal(inboundKnownRes.agentVariables.job_title, 'Frontend Engineer');
+
+  // Verify old outbound doc remained untouched while inbound doc was created cleanly
+  const oldOutboundSnap = await db.collection('ai_screenings').doc('scr_old_outbound').get();
+  assert.equal(oldOutboundSnap.data().call_direction, 'outbound');
+  const knownDocId = buildInboundDocId('20261206/inb-known-caller-2');
+  const savedKnownSnap = await db.collection('ai_screenings').doc(knownDocId).get();
+  assert.equal(savedKnownSnap.exists, true);
+  assert.equal(savedKnownSnap.data().call_direction, 'inbound');
+  assert.equal(savedKnownSnap.data().is_new_caller, false);
+  assert.equal(savedKnownSnap.data().team_id, 'team_rec_1');
+});
+
+test('Scenario 32: Inbound Analytics ingestion saves full new-caller intake fields idempotently', async () => {
+  const savedEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+  };
+  const originalFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test-sarvam-key';
+  process.env.SARVAM_ORG_ID = 'org-test';
+  process.env.SARVAM_WORKSPACE_ID = 'ws-test';
+  process.env.SARVAM_APP_ID = 'app-inbound-test';
+  process.env.SARVAM_APP_VERSION = 'auto';
+  process.env.SARVAM_CONNECTION_ID = 'conn-test';
+  process.env.SARVAM_AGENT_PHONE = '+918064265512';
+
+  const sampleTranscript = {
+    messages: [
+      { role: 'assistant', content: 'Hi! May I know your full name and what job role you are looking for?', language_name: 'English' },
+      { role: 'user', content: 'My name is Rohan Sharma and I am looking for a Backend Node.js Engineer role.', language_name: 'English' },
+      { role: 'assistant', content: 'Great, how much experience do you have and what do you do at your current company?', language_name: 'English' },
+      { role: 'user', content: 'I have 4 years experience at FinStack Pvt Ltd in Pune, where I build Node.js payment APIs.', language_name: 'English' },
+      { role: 'assistant', content: 'What is your current salary and expected salary?', language_name: 'English' },
+      { role: 'user', content: 'Current is 14 LPA and I expect 18 LPA.', language_name: 'English' },
+    ],
+  };
+
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/attempts')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              attempt_id: 'NO_JOB_ID',
+              interaction_id: '20261206/inb-analytics-99',
+              connectivity_status: 'connected',
+              failure_reason: 'NO_FAILURE_REASON',
+              ended_by: 'USER_ENDS',
+              duration_in_seconds: 94.2,
+              start_datetime: '2026-12-06T08:15:00',
+              end_datetime: '2026-12-06T08:16:34',
+              language_name: 'English',
+              channel_direction: 'inbound',
+              user_contact: '+919111222333',
+              bot_contact_identifier: '+918064265512',
+              deployment_id: 'InterviewXp-bc4ddb62-7900',
+              app_version: 6,
+              agent_variables: {
+                user_name: 'Rohan Sharma',
+                desired_job_role: 'Backend Node.js Engineer',
+                total_experience: '4 years',
+                current_company: 'FinStack Pvt Ltd',
+                current_work_summary: 'Builds Node.js payment webhook APIs and PostgreSQL services',
+                current_location: 'Pune',
+                current_salary: '14 LPA',
+                expected_salary: '18 LPA',
+                salary_expectation: '18 LPA',
+                notice_period_availability: '30 days',
+                call_summary: 'Experienced Node.js backend engineer based in Pune seeking 18 LPA.',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('/transcripts/')) {
+      return new Response(JSON.stringify(sampleTranscript), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('/recordings/')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  try {
+    const db = createInMemoryDb({});
+    const ingested = await ingestRecentInboundSarvamAttempts({
+      db,
+      actorTeamId: 'team_rec_1',
+      existingDocs: [],
+      force: true,
+    });
+
+    assert.equal(ingested.length, 1);
+    const record = ingested[0];
+    assert.equal(record.call_direction, 'inbound');
+    assert.equal(record.is_new_caller, true);
+    assert.equal(record.sarvam_attempt_id, null);
+    assert.equal(record.sarvam_interaction_id, '20261206/inb-analytics-99');
+    assert.equal(record.sarvam_app_version, 6);
+    assert.equal(record.candidate_phone, '+919111222333');
+    assert.equal(record.candidate_name, 'Rohan Sharma');
+    assert.equal(record.job_title, 'Backend Node.js Engineer');
+    assert.equal(record.failure_reason, null);
+    assert.equal(record.team_id, 'team_rec_1');
+
+    assert.equal(record.intake_details_json.caller_name, 'Rohan Sharma');
+    assert.equal(record.intake_details_json.desired_job_role, 'Backend Node.js Engineer');
+    assert.equal(record.intake_details_json.total_experience, '4 years');
+    assert.equal(record.intake_details_json.current_company, 'FinStack Pvt Ltd');
+    assert.match(record.intake_details_json.current_work_summary, /payment webhook APIs/i);
+    assert.equal(record.intake_details_json.current_location, 'Pune');
+    assert.equal(record.intake_details_json.current_salary, '14 LPA');
+    assert.equal(record.intake_details_json.expected_salary, '18 LPA');
+    assert.equal(record.extracted_answers_json.current_salary, '14 LPA');
+    assert.equal(record.extracted_answers_json.expected_salary, '18 LPA');
+    assert.equal(record.extracted_answers_json.salary_expectation, '18 LPA');
+    assert.ok(record.scorecard_json && record.scorecard_json.overall_score > 0);
+    assert.equal(record.scorecard_json.score_band !== 'Not Evaluated', true);
+
+    // Calling upsert again with same interaction_id stays single-doc idempotent
+    await upsertInboundScreeningFromSarvamPayload({
+      db,
+      sarvamPayload: {
+        attempt_id: 'NO_JOB_ID',
+        interaction_id: '20261206/inb-analytics-99',
+        channel_direction: 'inbound',
+        connectivity_status: 'connected',
+        user_contact: '+919111222333',
+        duration_in_seconds: 94.2,
+      },
+      defaultTeamId: 'team_rec_1',
+    });
+    assert.equal(db._store.get('ai_screenings').size, 1);
+  } finally {
+    global.fetch = originalFetch;
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });

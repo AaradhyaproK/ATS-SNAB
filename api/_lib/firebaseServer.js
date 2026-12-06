@@ -200,5 +200,12 @@ export function canAccessRecord(actor, record) {
 
   if (ownerUids.includes(actor.uid)) return true;
   if (actor.teamId && (teamIds.includes(actor.teamId) || ownerUids.includes(actor.teamId))) return true;
+  if (
+    record.call_direction === 'inbound' &&
+    (!record.team_id || record.team_id === 'inbound_shared') &&
+    actor.isRecruiter
+  ) {
+    return true;
+  }
   return false;
 }

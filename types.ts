@@ -419,13 +419,18 @@ export interface AiScreeningQAPair {
 }
 
 export interface AiScreeningExtractedAnswers {
+  candidate_name?: string | null;
+  desired_job_role?: string | null;
   notice_period: string | null;
   current_location: string | null;
   total_experience: string | null;
   relevant_experience: string | null;
   current_company: string | null;
+  current_work_summary?: string | null;
   technical_skills: string[];
   project_experience: string[];
+  current_salary?: string | null;
+  expected_salary?: string | null;
   salary_expectation: string | null;
   job_interest: string | null;
   joining_availability: string | null;
@@ -491,8 +496,29 @@ export interface AiPreScreenSummary {
   submitted_at?: string | null;
 }
 
+export interface AiScreeningIntakeDetails {
+  caller_name?: string | null;
+  desired_job_role?: string | null;
+  total_experience?: string | null;
+  relevant_experience?: string | null;
+  current_company?: string | null;
+  current_work_summary?: string | null;
+  current_location?: string | null;
+  current_salary?: string | null;
+  expected_salary?: string | null;
+  notice_period?: string | null;
+  preferred_language?: string | null;
+  call_summary?: string | null;
+}
+
 export interface AiScreeningRecord {
   id: string;
+  call_direction?: 'outbound' | 'inbound';
+  is_new_caller?: boolean;
+  ended_by?: string | null;
+  bot_contact_identifier?: string | null;
+  sarvam_deployment_id?: string | null;
+  intake_details_json?: AiScreeningIntakeDetails | null;
   candidate_id: string;
   candidate_email?: string;
   candidate_name: string;
@@ -506,10 +532,10 @@ export interface AiScreeningRecord {
   share_token?: string | null;
   share_enabled?: boolean;
   is_public_shared?: boolean;
-  sarvam_attempt_id: string;
+  sarvam_attempt_id: string | null;
   sarvam_interaction_id: string | null;
   sarvam_agent_id: string;
-  sarvam_app_version?: number;
+  sarvam_app_version?: number | null;
   language: AiScreeningLanguage;
   detected_language?: string | null;
   max_duration_seconds?: number;

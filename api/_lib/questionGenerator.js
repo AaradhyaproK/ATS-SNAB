@@ -790,13 +790,18 @@ export function buildSarvamAgentVariables({
 
 export function createEmptyExtractedAnswers(preferredLanguage = null) {
   return {
+    candidate_name: null,
+    desired_job_role: null,
     notice_period: null,
     current_location: null,
     total_experience: null,
     relevant_experience: null,
     current_company: null,
+    current_work_summary: null,
     technical_skills: [],
     project_experience: [],
+    current_salary: null,
+    expected_salary: null,
     salary_expectation: null,
     job_interest: null,
     joining_availability: null,
@@ -1134,6 +1139,8 @@ export function buildDeterministicGroundedScorecard({
   transcriptTurns = [],
   extractedAnswers = null,
   candidateContext = {},
+  callDirection = 'outbound',
+  isNewCaller = false,
 }) {
   const candidateTurns = (transcriptTurns || []).filter((t) => t.speaker === 'candidate');
   const qaPairs = Array.isArray(extractedAnswers?.qa_pairs) ? extractedAnswers.qa_pairs : [];
@@ -1162,7 +1169,10 @@ export function buildDeterministicGroundedScorecard({
       overall_score: 0,
       max_score: 10,
       score_band: 'Not Evaluated',
-      verdict_headline: 'No candidate screening responses were collected on this call.',
+      verdict_headline:
+        callDirection === 'inbound'
+          ? 'Caller disconnected before intake questions were answered.'
+          : 'No candidate screening responses were collected on this call.',
       dimensions: [],
       evaluated_at: new Date().toISOString(),
       scorer: 'not_evaluated',
@@ -1191,6 +1201,105 @@ export function buildDeterministicGroundedScorecard({
     candidateTurns.reduce((sum, t) => sum + String(t.original_text || '').split(/\s+/).filter(Boolean).length, 0) /
     Math.max(1, candidateTurns.length);
 
+  const isInboundIntake =
+    (callDirection === 'inbound' || Boolean(isNewCaller) || Boolean(candidateContext?.is_new_caller)) &&
+    reqSkills.length === 0;
+
+  if (isInboundIntake) {
+    const intakeSignals = [
+      { label: 'Caller Name', value: extractedAnswers?.candidate_name },
+      { label: 'Desired Role', value: extractedAnswers?.desired_job_role },
+      { label: 'Experience', value: extractedAnswers?.total_experience || extractedAnswers?.relevant_experience },
+      { label: 'Current Company / Work', value: extractedAnswers?.current_company || extractedAnswers?.current_work_summary },
+      { label: 'Location', value: extractedAnswers?.current_location },
+      { label: 'Current Salary', value: extractedAnswers?.current_salary },
+      { label: 'Expected Salary', value: extractedAnswers?.expected_salary || extractedAnswers?.salary_expectation },
+    ];
+    const capturedIntake = intakeSignals.filter((s) => Boolean(s.value));
+    const intakeRatio = capturedIntake.length / intakeSignals.length;
+    const backgroundScore = clampScore10(
+      4 +
+        (extractedAnswers?.total_experience ? 2 : 0) +
+        (extractedAnswers?.current_company ? 2 : 0) +
+        (extractedAnswers?.current_work_summary ? 2 : 0)
+    );
+    const qaScore = clampScore10(3.5 + intakeRatio * 5 + Math.min(1.5, candidateTurns.length * 0.25));
+    const roleClarityScore = clampScore10(
+      4 +
+        (extractedAnswers?.desired_job_role ? 3 : 0) +
+        (candSkills.length > 0 || extractedAnswers?.current_work_summary ? 2 : 0) +
+        (extractedAnswers?.total_experience ? 1 : 0)
+    );
+    const commScore = clampScore10(4.5 + Math.min(3, candidateTurns.length * 0.35) + Math.min(2.5, avgTurnWords / 10));
+    const logisticsSignals = [
+      extractedAnswers?.current_location,
+      extractedAnswers?.current_salary,
+      extractedAnswers?.expected_salary || extractedAnswers?.salary_expectation,
+      extractedAnswers?.notice_period || extractedAnswers?.joining_availability,
+    ].filter(Boolean);
+    const logisticsScore = clampScore10(3.5 + logisticsSignals.length * 1.6);
+
+    const dimensions = [
+      {
+        key: 'resume_match',
+        label: 'Background & Profile',
+        score: backgroundScore,
+        rationale: `Captured ${[extractedAnswers?.total_experience, extractedAnswers?.current_company].filter(Boolean).join(' at ') || 'caller background details'} during inbound intake.`,
+        evidence: [
+          extractedAnswers?.total_experience ? `Experience: ${extractedAnswers.total_experience}` : null,
+          extractedAnswers?.current_company ? `Current company: ${extractedAnswers.current_company}` : null,
+          extractedAnswers?.current_work_summary ? `Role details: ${String(extractedAnswers.current_work_summary).slice(0, 120)}` : null,
+        ].filter(Boolean),
+      },
+      {
+        key: 'qa_depth',
+        label: 'Intake Completeness',
+        score: qaScore,
+        rationale: `Inbound caller provided ${capturedIntake.length}/${intakeSignals.length} requested intake fields across ${candidateTurns.length} spoken turn(s).`,
+        evidence: capturedIntake.slice(0, 4).map((s) => `${s.label}: ${String(s.value).slice(0, 80)}`),
+      },
+      {
+        key: 'technical_jd_fit',
+        label: 'Role & Work Clarity',
+        score: roleClarityScore,
+        rationale: extractedAnswers?.desired_job_role
+          ? `Caller expressed interest in "${extractedAnswers.desired_job_role}"${candSkills.length ? ` with mentioned skills: ${candSkills.slice(0, 4).join(', ')}` : ''}.`
+          : 'Desired job role still needs confirmation with a recruiter.',
+        evidence: [
+          extractedAnswers?.desired_job_role ? `Desired role: ${extractedAnswers.desired_job_role}` : null,
+          extractedAnswers?.current_work_summary ? `Current work: ${String(extractedAnswers.current_work_summary).slice(0, 110)}` : null,
+        ].filter(Boolean),
+      },
+      {
+        key: 'communication_clarity',
+        score: commScore,
+        rationale: `Maintained ${candidateTurns.length} spoken turn(s) in ${extractedAnswers?.preferred_language || 'call language'} with ~${Math.round(avgTurnWords)} words per reply.`,
+        evidence: candidateTurns.slice(0, 2).map((t) => String(t.original_text || '').slice(0, 110)),
+      },
+      {
+        key: 'logistics_readiness',
+        score: logisticsScore,
+        rationale: `Captured ${logisticsSignals.length}/4 logistics & compensation details (location, current CTC, expected CTC, notice).`,
+        evidence: [
+          extractedAnswers?.current_location ? `Location: ${extractedAnswers.current_location}` : null,
+          extractedAnswers?.current_salary ? `Current salary: ${extractedAnswers.current_salary}` : null,
+          extractedAnswers?.expected_salary || extractedAnswers?.salary_expectation
+            ? `Expected salary: ${extractedAnswers.expected_salary || extractedAnswers.salary_expectation}`
+            : null,
+        ].filter(Boolean),
+      },
+    ];
+
+    return normalizeScorecard(
+      {
+        verdict_headline: `Inbound caller intake captured ${capturedIntake.length}/${intakeSignals.length} key profile fields — review for role matching.`,
+        dimensions,
+      },
+      dimensions,
+      'deterministic_grounded'
+    );
+  }
+
   const resumeScore = clampScore10(
     4.5 +
       (candidateContext?.resume_analysis_status === 'analyzed' ? 2.5 : candidateContext?.resume_analysis_status === 'partial' ? 1.5 : 0.5) +
@@ -1208,7 +1317,7 @@ export function buildDeterministicGroundedScorecard({
   const logisticsCount = [
     extractedAnswers?.notice_period,
     extractedAnswers?.current_location,
-    extractedAnswers?.salary_expectation,
+    extractedAnswers?.expected_salary || extractedAnswers?.salary_expectation,
     extractedAnswers?.job_interest,
   ].filter(Boolean).length;
   const logisticsScore = clampScore10(4 + logisticsCount * 1.4);
@@ -1252,12 +1361,51 @@ export function buildDeterministicGroundedScorecard({
       evidence: [
         extractedAnswers?.notice_period ? `Notice: ${extractedAnswers.notice_period}` : null,
         extractedAnswers?.current_location ? `Location: ${extractedAnswers.current_location}` : null,
-        extractedAnswers?.salary_expectation ? `Expectation: ${extractedAnswers.salary_expectation}` : null,
+        extractedAnswers?.expected_salary || extractedAnswers?.salary_expectation
+          ? `Expectation: ${extractedAnswers.expected_salary || extractedAnswers.salary_expectation}`
+          : null,
       ].filter(Boolean),
     },
   ];
 
   return normalizeScorecard({ dimensions }, dimensions, 'deterministic_grounded');
+}
+
+function buildIntakeVarsFallback(vars = {}, preferredLanguage = null, cleanStrOrNull) {
+  const expected = cleanStrOrNull(
+    vars.expected_salary || vars.expected_ctc || vars.salary_expectation
+  );
+  return {
+    candidate_name: cleanStrOrNull(vars.caller_name || vars.candidate_name || vars.user_name),
+    desired_job_role: cleanStrOrNull(
+      vars.desired_job_role || vars.desired_role || vars.job_wanted || vars.target_role || vars.job_title
+    ),
+    notice_period: cleanStrOrNull(vars.notice_period || vars.notice_period_availability),
+    current_location: cleanStrOrNull(
+      vars.current_location || vars.caller_location || vars.location || vars.location_fit || vars.job_location
+    ),
+    total_experience: cleanStrOrNull(vars.total_experience || vars.experience),
+    relevant_experience: cleanStrOrNull(vars.relevant_experience || vars.experience_notes),
+    current_company: cleanStrOrNull(vars.current_company || vars.company_name),
+    current_work_summary: cleanStrOrNull(
+      vars.current_work_summary ||
+        vars.current_responsibilities ||
+        vars.current_role ||
+        vars.work_arrangement ||
+        vars.experience_notes
+    ),
+    technical_skills: toStringArray(vars.technical_skills, 15),
+    project_experience: toStringArray(vars.project_experience, 10),
+    current_salary: cleanStrOrNull(vars.current_salary || vars.current_ctc || vars.present_salary),
+    expected_salary: expected,
+    salary_expectation: expected,
+    job_interest: cleanStrOrNull(vars.job_interest || vars.interest_level),
+    joining_availability: cleanStrOrNull(vars.joining_availability || vars.notice_period_availability),
+    preferred_language:
+      cleanStrOrNull(vars.preferred_language) ||
+      (preferredLanguage && preferredLanguage !== 'Auto' ? preferredLanguage : null),
+    candidate_questions: toStringArray(vars.candidate_questions, 10),
+  };
 }
 
 export async function extractStructuredScreeningResult({
@@ -1268,6 +1416,8 @@ export async function extractStructuredScreeningResult({
   candidateContext,
   preferredLanguage,
   callReferenceMs = Date.now(),
+  callDirection = candidateContext?.call_direction || 'outbound',
+  isNewCaller = Boolean(candidateContext?.is_new_caller),
 }) {
   const candidateTurns = (transcriptTurns || []).filter((t) => t.speaker === 'candidate');
   const vars = finalAgentVariables && typeof finalAgentVariables === 'object' ? finalAgentVariables : {};
@@ -1290,7 +1440,9 @@ export async function extractStructuredScreeningResult({
             ? 'Call failed before connecting. No screening answers were collected.'
             : callStatus === 'consent_declined'
               ? 'Candidate declined recording/AI screening consent during the call.'
-              : 'No candidate speech recorded in transcript.';
+              : callDirection === 'inbound'
+                ? 'Caller disconnected before speaking / no caller responses recorded in transcript.'
+                : 'No candidate speech recorded in transcript.';
 
     empty.screening_summary = reasonText;
     return {
@@ -1300,7 +1452,9 @@ export async function extractStructuredScreeningResult({
         candidate_experience_summary: null,
         jd_relevance: null,
         relevant_technical_experience: null,
-        missing_information: ['No candidate answers captured on call'],
+        missing_information: [
+          callDirection === 'inbound' ? 'Caller hung up before intake responses' : 'No candidate answers captured on call',
+        ],
         potential_follow_up_questions: [],
       },
       scorecard: buildDeterministicGroundedScorecard({
@@ -1308,6 +1462,8 @@ export async function extractStructuredScreeningResult({
         transcriptTurns,
         extractedAnswers: empty,
         candidateContext,
+        callDirection,
+        isNewCaller,
       }),
     };
   }
@@ -1319,23 +1475,11 @@ export async function extractStructuredScreeningResult({
     if (!s || /^(null|undefined|n\/a|none|not mentioned|not provided)$/i.test(s)) return null;
     return s;
   };
+  const varsFallback = buildIntakeVarsFallback(vars, preferredLanguage, cleanStrOrNull);
 
   if (!clientBundle) {
     const fallback = {
-      notice_period: cleanStrOrNull(vars.notice_period || vars.notice_period_availability),
-      current_location: cleanStrOrNull(vars.current_location || vars.location_fit),
-      total_experience: cleanStrOrNull(vars.total_experience),
-      relevant_experience: cleanStrOrNull(vars.relevant_experience || vars.experience_notes),
-      current_company: cleanStrOrNull(vars.current_company),
-      technical_skills: toStringArray(vars.technical_skills, 15),
-      project_experience: toStringArray(vars.project_experience, 10),
-      salary_expectation: cleanStrOrNull(vars.salary_expectation),
-      job_interest: cleanStrOrNull(vars.job_interest || vars.interest_level),
-      joining_availability: cleanStrOrNull(vars.joining_availability || vars.notice_period_availability),
-      preferred_language:
-        cleanStrOrNull(vars.preferred_language) ||
-        (preferredLanguage && preferredLanguage !== 'Auto' ? preferredLanguage : null),
-      candidate_questions: toStringArray(vars.candidate_questions, 10),
+      ...varsFallback,
       callback_requested: deterministicCallback.callback_requested,
       callback_time_text: deterministicCallback.callback_time_text,
       callback_suggested_iso: deterministicCallback.callback_suggested_iso,
@@ -1348,7 +1492,7 @@ export async function extractStructuredScreeningResult({
                 ? `: ${deterministicCallback.callback_time_text}`
                 : ''
             }.`
-          : `Screening call captured ${candidateTurns.length} candidate responses.`),
+          : `${callDirection === 'inbound' ? 'Inbound call' : 'Screening call'} captured ${candidateTurns.length} candidate responses.`),
       follow_up_required: true,
       qa_pairs: [],
     };
@@ -1357,8 +1501,12 @@ export async function extractStructuredScreeningResult({
       screeningSummary: fallback.screening_summary,
       structuredSummary: {
         candidate_experience_summary: fallback.screening_summary,
-        jd_relevance: 'Review candidate transcript directly.',
-        relevant_technical_experience: fallback.technical_skills.join(', ') || null,
+        jd_relevance:
+          callDirection === 'inbound' && !candidateContext?.job_title
+            ? 'Inbound caller intake — match against open requisitions.'
+            : 'Review candidate transcript directly.',
+        relevant_technical_experience:
+          fallback.current_work_summary || fallback.technical_skills.join(', ') || null,
         missing_information: [],
         potential_follow_up_questions: [],
       },
@@ -1367,27 +1515,35 @@ export async function extractStructuredScreeningResult({
         transcriptTurns,
         extractedAnswers: fallback,
         candidateContext,
+        callDirection,
+        isNewCaller,
       }),
     };
   }
 
-  const systemInstruction = `You extract structured candidate screening information and produce an objective 10-point evaluation strictly grounded in the candidate's resume context, job description, and real call transcript.
+  const systemInstruction = `You extract structured candidate screening and inbound caller intake information and produce an objective 10-point evaluation strictly grounded in the candidate's resume context (if any), job description (if any), final_agent_variables, and real call transcript.
 STRICT ACCURACY RULES:
-1. Only extract facts EXPLICITLY stated by the candidate in the transcript (or confirmed via final_agent_variables from the call).
-2. If the candidate did NOT provide an answer for a field, output null (or [] for arrays). NEVER invent, infer from the resume, or guess missing answers.
-3. Preserve candidate-stated answers in qa_pairs verbatim/faithfully and clearly separate them from AI summary commentary.
-4. Score each of the 5 scorecard dimensions from 0.0 to 10.0 using ONLY verified evidence from resume_context, jd_requirements, Q&A responses, and transcript. Cite concrete evidence snippets for every dimension.
-5. NEVER recommend automatic rejection. Provide objective observations, missing information, and helpful follow-up questions for the human recruiter.
-6. Output valid JSON only matching this exact structure:
+1. Only extract facts EXPLICITLY stated by the candidate/caller in the transcript (or confirmed via final_agent_variables from the call).
+2. If the caller did NOT provide an answer for a field, output null (or [] for arrays). NEVER invent, infer from the resume, or guess missing answers.
+3. For inbound new-caller intake calls, carefully extract ALL spoken intake fields: candidate_name, desired_job_role (the job/role they want), total_experience, current_company, current_work_summary (what they do / their day-to-day work at their current company), current_location, current_salary, expected_salary (and copy to salary_expectation), notice_period, preferred_language.
+4. Preserve candidate-stated answers in qa_pairs verbatim/faithfully and clearly separate them from AI summary commentary.
+5. Score each of the 5 scorecard dimensions from 0.0 to 10.0 using ONLY verified evidence from resume_context (if present), jd_requirements (if present), Q&A responses, and transcript. For open inbound intake calls without a preset JD, evaluate intake completeness, clarity of target role & current work, communication, and logistics/compensation clarity. Cite concrete evidence snippets for every dimension.
+6. NEVER recommend automatic rejection. Provide objective observations, missing information, and helpful follow-up questions for the human recruiter.
+7. Output valid JSON only matching this exact structure:
 {
   "extracted_answers": {
+    "candidate_name": string | null,
+    "desired_job_role": string | null,
     "notice_period": string | null,
     "current_location": string | null,
     "total_experience": string | null,
     "relevant_experience": string | null,
     "current_company": string | null,
+    "current_work_summary": string | null,
     "technical_skills": string[],
     "project_experience": string[],
+    "current_salary": string | null,
+    "expected_salary": string | null,
     "salary_expectation": string | null,
     "job_interest": string | null,
     "joining_availability": string | null,
@@ -1436,6 +1592,8 @@ STRICT ACCURACY RULES:
 
   const userPrompt = JSON.stringify(
     {
+      call_direction: callDirection,
+      is_new_caller: Boolean(isNewCaller),
       call_timestamp_ist: formatIstReferenceString(callReferenceMs),
       job_title: candidateContext?.job_title || null,
       required_skills: candidateContext?.required_skills || [],
@@ -1473,19 +1631,36 @@ STRICT ACCURACY RULES:
     const ea = parsed?.extracted_answers || {};
     const ss = parsed?.structured_summary || {};
 
+    const resolvedExpectedSalary =
+      cleanStrOrNull(ea.expected_salary) ||
+      cleanStrOrNull(ea.salary_expectation) ||
+      varsFallback.expected_salary;
+    const mergedSkills = Array.from(
+      new Set([...toStringArray(ea.technical_skills, 20), ...varsFallback.technical_skills])
+    ).slice(0, 20);
+    const mergedProjects = Array.from(
+      new Set([...toStringArray(ea.project_experience, 10), ...varsFallback.project_experience])
+    ).slice(0, 10);
+
     const extractedAnswers = {
-      notice_period: cleanStrOrNull(ea.notice_period),
-      current_location: cleanStrOrNull(ea.current_location),
-      total_experience: cleanStrOrNull(ea.total_experience),
-      relevant_experience: cleanStrOrNull(ea.relevant_experience),
-      current_company: cleanStrOrNull(ea.current_company),
-      technical_skills: toStringArray(ea.technical_skills, 20),
-      project_experience: toStringArray(ea.project_experience, 10),
-      salary_expectation: cleanStrOrNull(ea.salary_expectation),
-      job_interest: cleanStrOrNull(ea.job_interest),
-      joining_availability: cleanStrOrNull(ea.joining_availability),
+      candidate_name: cleanStrOrNull(ea.candidate_name) || varsFallback.candidate_name,
+      desired_job_role: cleanStrOrNull(ea.desired_job_role) || varsFallback.desired_job_role,
+      notice_period: cleanStrOrNull(ea.notice_period) || varsFallback.notice_period,
+      current_location: cleanStrOrNull(ea.current_location) || varsFallback.current_location,
+      total_experience: cleanStrOrNull(ea.total_experience) || varsFallback.total_experience,
+      relevant_experience: cleanStrOrNull(ea.relevant_experience) || varsFallback.relevant_experience,
+      current_company: cleanStrOrNull(ea.current_company) || varsFallback.current_company,
+      current_work_summary: cleanStrOrNull(ea.current_work_summary) || varsFallback.current_work_summary,
+      technical_skills: mergedSkills,
+      project_experience: mergedProjects,
+      current_salary: cleanStrOrNull(ea.current_salary) || varsFallback.current_salary,
+      expected_salary: resolvedExpectedSalary,
+      salary_expectation: resolvedExpectedSalary,
+      job_interest: cleanStrOrNull(ea.job_interest) || varsFallback.job_interest,
+      joining_availability: cleanStrOrNull(ea.joining_availability) || varsFallback.joining_availability,
       preferred_language:
         cleanStrOrNull(ea.preferred_language) ||
+        varsFallback.preferred_language ||
         (preferredLanguage && preferredLanguage !== 'Auto' ? preferredLanguage : null),
       candidate_questions: toStringArray(ea.candidate_questions, 10),
       ...(() => {
@@ -1508,7 +1683,7 @@ STRICT ACCURACY RULES:
           callback_suggested_ms: finalMs,
         };
       })(),
-      screening_summary: String(ea.screening_summary || ss.candidate_experience_summary || '').trim(),
+      screening_summary: String(ea.screening_summary || ss.candidate_experience_summary || cleanStrOrNull(vars.call_summary) || '').trim(),
       follow_up_required: ea.follow_up_required !== undefined ? Boolean(ea.follow_up_required) : true,
       qa_pairs: Array.isArray(ea.qa_pairs)
         ? ea.qa_pairs.map((p) => ({
@@ -1524,7 +1699,8 @@ STRICT ACCURACY RULES:
       candidate_experience_summary:
         cleanStrOrNull(ss.candidate_experience_summary) || extractedAnswers.screening_summary,
       jd_relevance: cleanStrOrNull(ss.jd_relevance),
-      relevant_technical_experience: cleanStrOrNull(ss.relevant_technical_experience),
+      relevant_technical_experience:
+        cleanStrOrNull(ss.relevant_technical_experience) || extractedAnswers.current_work_summary,
       missing_information: toStringArray(ss.missing_information, 10),
       potential_follow_up_questions: toStringArray(ss.potential_follow_up_questions, 8),
     };
@@ -1534,6 +1710,8 @@ STRICT ACCURACY RULES:
       transcriptTurns,
       extractedAnswers,
       candidateContext,
+      callDirection,
+      isNewCaller,
     });
     const scorecard =
       Array.isArray(parsed?.scorecard?.dimensions) && parsed.scorecard.dimensions.length > 0
@@ -1548,19 +1726,24 @@ STRICT ACCURACY RULES:
     };
   } catch (err) {
     console.warn('[AnswerExtractor] Bedrock extraction fallback:', err?.message);
-    const fallback = createEmptyExtractedAnswers(preferredLanguage);
+    const fallback = {
+      ...createEmptyExtractedAnswers(preferredLanguage),
+      ...varsFallback,
+    };
     fallback.callback_requested = deterministicCallback.callback_requested;
     fallback.callback_time_text = deterministicCallback.callback_time_text;
     fallback.callback_suggested_iso = deterministicCallback.callback_suggested_iso;
     fallback.callback_suggested_ms = deterministicCallback.callback_suggested_ms;
-    fallback.screening_summary = `Screening transcript recorded (${candidateTurns.length} candidate responses). Automatic extraction unavailable; review transcript directly.`;
+    fallback.screening_summary =
+      cleanStrOrNull(vars.call_summary) ||
+      `Screening transcript recorded (${candidateTurns.length} candidate responses). Automatic extraction unavailable; review transcript directly.`;
     return {
       extractedAnswers: fallback,
       screeningSummary: fallback.screening_summary,
       structuredSummary: {
         candidate_experience_summary: fallback.screening_summary,
         jd_relevance: null,
-        relevant_technical_experience: null,
+        relevant_technical_experience: fallback.current_work_summary || null,
         missing_information: [],
         potential_follow_up_questions: [],
       },
@@ -1569,6 +1752,8 @@ STRICT ACCURACY RULES:
         transcriptTurns,
         extractedAnswers: fallback,
         candidateContext,
+        callDirection,
+        isNewCaller,
       }),
     };
   }

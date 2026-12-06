@@ -18,7 +18,9 @@ import {
   MessageSquare,
   Pause,
   PhoneCall,
+  PhoneIncoming,
   PhoneOff,
+  PhoneOutgoing,
   Play,
   Plus,
   RefreshCw,
@@ -28,6 +30,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   User,
+  UserPlus,
   Volume2,
   X,
 } from 'lucide-react';
@@ -199,6 +202,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
   // Search, Filter & Sort state
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [directionFilter, setDirectionFilter] = useState<'all' | 'outbound' | 'inbound'>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [scoreFilter, setScoreFilter] = useState<ScoreFilterOption>('all');
   const [decisionFilter, setDecisionFilter] = useState<string>('all');
@@ -207,6 +211,17 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const [dialingDue, setDialingDue] = useState<boolean>(false);
   const [dialingRowId, setDialingRowId] = useState<string>('');
   const [syncingRowId, setSyncingRowId] = useState<string>('');
+
+  const { inboundCallsCount, outboundCallsCount } = useMemo(() => {
+    const list = usage?.recentCalls || [];
+    let inbound = 0;
+    let outbound = 0;
+    for (const c of list) {
+      if (c.call_direction === 'inbound') inbound += 1;
+      else outbound += 1;
+    }
+    return { inboundCallsCount: inbound, outboundCallsCount: outbound };
+  }, [usage?.recentCalls]);
 
   const scheduledCalls = useMemo(
     () => (usage?.recentCalls || []).filter((c) => c.call_status === 'scheduled'),
@@ -223,14 +238,15 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     [usage?.recentCalls]
   );
 
-  const loadUsage = async (options: { silent?: boolean } = {}) => {
+  const loadUsage = async (options: { silent?: boolean; forceRefresh?: boolean } = {}) => {
     const silent = Boolean(options?.silent);
+    const forceRefresh = Boolean(options?.forceRefresh);
     if (!silent) {
       setLoading(true);
       setError('');
     }
     try {
-      const data = await getAiScreeningUsage();
+      const data = await getAiScreeningUsage(forceRefresh);
       setUsage(data);
       if (data.settings?.default_max_duration_seconds) {
         setCallMaxDuration(data.settings.default_max_duration_seconds);
@@ -295,7 +311,14 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     const q = searchQuery.trim().toLowerCase();
 
     const filtered = list.filter((call) => {
+      const dir = call.call_direction === 'inbound' ? 'inbound' : 'outbound';
+      if (directionFilter !== 'all' && dir !== directionFilter) {
+        return false;
+      }
+
       if (q) {
+        const intake = call.intake_details_json;
+        const ext = call.extracted_answers_json;
         const hay = [
           call.candidate_name,
           call.candidate_phone,
@@ -303,6 +326,14 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
           call.job_title,
           call.company_name,
           call.id,
+          dir,
+          call.is_new_caller ? 'new caller' : '',
+          intake?.desired_job_role,
+          intake?.current_company || ext?.current_company,
+          intake?.current_location || ext?.current_location,
+          intake?.current_work_summary || ext?.current_work_summary,
+          intake?.current_salary || ext?.current_salary,
+          intake?.expected_salary || ext?.expected_salary || ext?.salary_expectation,
           displayCallLanguage(call),
         ]
           .filter(Boolean)
@@ -374,10 +405,11 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     });
 
     return sorted;
-  }, [usage?.recentCalls, searchQuery, statusFilter, scoreFilter, decisionFilter, sortBy]);
+  }, [usage?.recentCalls, searchQuery, directionFilter, statusFilter, scoreFilter, decisionFilter, sortBy]);
 
   const hasActiveFilters =
     Boolean(searchQuery.trim()) ||
+    directionFilter !== 'all' ||
     statusFilter !== 'all' ||
     scoreFilter !== 'all' ||
     decisionFilter !== 'all' ||
@@ -385,6 +417,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
   const handleResetFilters = () => {
     setSearchQuery('');
+    setDirectionFilter('all');
     setStatusFilter('all');
     setScoreFilter('all');
     setDecisionFilter('all');
@@ -1137,7 +1170,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
               <button
                 type="button"
-                onClick={() => loadUsage()}
+                onClick={() => loadUsage({ forceRefresh: true })}
                 disabled={loading}
                 className="inline-flex items-center gap-2 h-9 px-4 rounded-xl bg-[#111215] text-white text-xs font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
               >
@@ -1405,11 +1438,55 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
 
             {/* Recent Calls Table */}
             <div className="rounded-2xl border border-[#E4E7DC] bg-white overflow-hidden shadow-2xs">
-              <div className="px-5 py-4 border-b border-[#E4E7DC] flex flex-wrap items-center justify-between gap-2">
+              <div className="px-5 py-4 border-b border-[#E4E7DC] flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <h2 id={recentCallsHeadingId} className="text-sm font-bold text-[#111215]">
-                    Recent Outbound AI Screening Calls
+                    Recent AI Screening Calls
                   </h2>
+                  <div
+                    role="group"
+                    aria-label="Filter calls by direction"
+                    className="inline-flex items-center p-0.5 rounded-xl bg-[#F2F4EC] border border-[#E4E7DC] text-[11px] font-bold"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={directionFilter === 'all'}
+                      onClick={() => setDirectionFilter('all')}
+                      className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                        directionFilter === 'all'
+                          ? 'bg-white text-[#111215] shadow-2xs'
+                          : 'text-[#575A51] hover:text-[#111215]'
+                      }`}
+                    >
+                      All ({usage.recentCalls.length})
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={directionFilter === 'outbound'}
+                      onClick={() => setDirectionFilter('outbound')}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                        directionFilter === 'outbound'
+                          ? 'bg-white text-[#111215] shadow-2xs'
+                          : 'text-[#575A51] hover:text-[#111215]'
+                      }`}
+                    >
+                      <PhoneOutgoing size={11} />
+                      <span>Outbound ({outboundCallsCount})</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={directionFilter === 'inbound'}
+                      onClick={() => setDirectionFilter('inbound')}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                        directionFilter === 'inbound'
+                          ? 'bg-sky-600 text-white shadow-2xs'
+                          : 'text-[#575A51] hover:text-[#111215]'
+                      }`}
+                    >
+                      <PhoneIncoming size={11} />
+                      <span>Inbound ({inboundCallsCount})</span>
+                    </button>
+                  </div>
                   {pendingCallsCount > 0 && (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900 text-[10px] font-extrabold">
                       <span className="size-1.5 rounded-full bg-sky-600 animate-ping" />
@@ -1978,7 +2055,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                   return (
                     <div className="px-4 py-10 text-center text-xs text-[#575A51]">
                       {usage.recentCalls.length === 0 ? (
-                        'No outbound AI screening calls recorded yet.'
+                        'No outbound or inbound AI screening calls recorded yet.'
                       ) : (
                         <span className="inline-flex items-center gap-2">
                           <Filter size={13} />
@@ -2001,8 +2078,22 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
-                              <div className="font-bold text-sm text-[#111215] truncate">
-                                {call.candidate_name}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-bold text-sm text-[#111215] truncate">
+                                  {call.candidate_name}
+                                </span>
+                                {call.call_direction === 'inbound' && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-100 text-sky-900 border border-sky-300 text-[10px] font-extrabold">
+                                    <PhoneIncoming size={10} />
+                                    <span>Inbound</span>
+                                  </span>
+                                )}
+                                {call.is_new_caller && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-extrabold">
+                                    <UserPlus size={10} />
+                                    <span>New Caller</span>
+                                  </span>
+                                )}
                               </div>
                               <div className="text-[11px] font-mono text-[#575A51] tabular-nums">
                                 {call.candidate_phone}
@@ -2010,6 +2101,19 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                               <div className="text-xs font-semibold text-[#383A33] mt-1 truncate">
                                 {call.job_title} · <span className="text-[#575A51] font-medium">{displayCallLanguage(call)}</span>
                               </div>
+                              {call.call_direction === 'inbound' && (call.intake_details_json?.current_location || call.intake_details_json?.expected_salary || call.intake_details_json?.total_experience) && (
+                                <div className="text-[11px] text-[#575A51] mt-0.5 truncate">
+                                  {[
+                                    call.intake_details_json?.total_experience,
+                                    call.intake_details_json?.current_location,
+                                    call.intake_details_json?.expected_salary
+                                      ? `Exp: ${call.intake_details_json.expected_salary}`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </div>
+                              )}
                             </div>
                             <div className="text-right shrink-0">
                               <div className="font-mono font-bold text-xs text-[#111215] tabular-nums">
@@ -2088,28 +2192,73 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                             >
                               <th
                                 scope="row"
-                                className="sticky left-0 z-10 bg-white group-hover:bg-[#F8F9F5] transition-colors px-4 py-3.5 border-b border-[#E4E7DC] font-normal text-left min-w-[155px]"
+                                className="sticky left-0 z-10 bg-white group-hover:bg-[#F8F9F5] transition-colors px-4 py-3.5 border-b border-[#E4E7DC] font-normal text-left min-w-[165px]"
                               >
                                 <div
                                   title={call.candidate_name}
-                                  className="font-bold text-[#111215] max-w-[165px] truncate"
+                                  className="font-bold text-[#111215] max-w-[175px] truncate"
                                 >
                                   {call.candidate_name}
                                 </div>
                                 <div className="text-[11px] font-mono text-[#575A51] tabular-nums whitespace-nowrap mt-0.5">
                                   {call.candidate_phone}
                                 </div>
+                                {call.call_direction === 'inbound' && (
+                                  <div className="flex flex-wrap items-center gap-1 mt-1">
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-sky-100 text-sky-900 border border-sky-300 text-[9px] font-extrabold uppercase tracking-wide">
+                                      <PhoneIncoming size={9} />
+                                      <span>Inbound</span>
+                                    </span>
+                                    {call.is_new_caller && (
+                                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-extrabold uppercase tracking-wide">
+                                        <UserPlus size={9} />
+                                        <span>New</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                               </th>
-                              <td className="px-4 py-3.5 border-b border-[#E4E7DC] min-w-[145px]">
+                              <td className="px-4 py-3.5 border-b border-[#E4E7DC] min-w-[155px]">
                                 <div
                                   title={call.job_title}
-                                  className="font-semibold text-[#111215] max-w-[180px] truncate"
+                                  className="font-semibold text-[#111215] max-w-[190px] truncate"
                                 >
                                   {call.job_title}
                                 </div>
                                 <div className="text-[11px] text-[#575A51] whitespace-nowrap mt-0.5">
                                   {displayCallLanguage(call)}
                                 </div>
+                                {call.call_direction === 'inbound' &&
+                                  (call.intake_details_json?.total_experience ||
+                                    call.intake_details_json?.current_location ||
+                                    call.intake_details_json?.expected_salary) && (
+                                    <div
+                                      title={[
+                                        call.intake_details_json?.total_experience,
+                                        call.intake_details_json?.current_company,
+                                        call.intake_details_json?.current_location,
+                                        call.intake_details_json?.current_salary
+                                          ? `Curr: ${call.intake_details_json.current_salary}`
+                                          : null,
+                                        call.intake_details_json?.expected_salary
+                                          ? `Exp: ${call.intake_details_json.expected_salary}`
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                      className="text-[10px] text-[#575A51] max-w-[190px] truncate mt-0.5"
+                                    >
+                                      {[
+                                        call.intake_details_json?.total_experience,
+                                        call.intake_details_json?.current_location,
+                                        call.intake_details_json?.expected_salary
+                                          ? `Exp: ${call.intake_details_json.expected_salary}`
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
                               </td>
                               <td className="px-4 py-3.5 border-b border-[#E4E7DC] min-w-[185px]">
                                 {renderStatusBlock(call)}

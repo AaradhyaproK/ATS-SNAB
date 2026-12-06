@@ -25,6 +25,7 @@ import {
   Pause,
   Phone,
   PhoneCall,
+  PhoneIncoming,
   PhoneOff,
   Play,
   Printer,
@@ -35,6 +36,7 @@ import {
   Sparkles,
   Target,
   User,
+  UserPlus,
   Volume2,
   X,
   XCircle,
@@ -1092,6 +1094,20 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {screening.call_direction === 'inbound' && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold border border-sky-300 dark:border-sky-500/35 bg-sky-50 dark:bg-sky-500/15 text-sky-900 dark:text-sky-200">
+                  <PhoneIncoming size={13} />
+                  <span>Inbound Call</span>
+                </span>
+              )}
+
+              {screening.is_new_caller && (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold border border-amber-300 dark:border-amber-500/35 bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-amber-200">
+                  <UserPlus size={13} />
+                  <span>New Caller Intake</span>
+                </span>
+              )}
+
               <span
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold border ${statusMeta.classes}`}
               >
@@ -1385,6 +1401,119 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
             </div>
           </div>
         </section>
+
+        {(screening.call_direction === 'inbound' ||
+          screening.intake_details_json ||
+          extracted?.desired_job_role ||
+          extracted?.current_salary ||
+          extracted?.current_work_summary) && (
+          <section
+            aria-labelledby="inbound-intake-heading"
+            className="rounded-3xl bg-white dark:bg-[#111114] border border-sky-200 dark:border-sky-500/25 p-5 sm:p-7 space-y-5 shadow-[0_12px_30px_rgba(0,0,0,0.02)]"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="inbound-intake-heading"
+                  className="text-lg sm:text-xl font-black text-[#111215] dark:text-white flex items-center gap-2"
+                >
+                  <PhoneIncoming size={20} className="text-sky-600 dark:text-sky-400" />
+                  <span>
+                    {screening.is_new_caller
+                      ? 'New Caller Inbound Intake Profile'
+                      : 'Inbound Call Screening Profile'}
+                  </span>
+                </h2>
+                <p className="text-xs sm:text-sm text-[#575A51] dark:text-gray-300 mt-1">
+                  Structured caller intake captured automatically during the inbound conversation on the Sarvam Samvaad line.
+                </p>
+              </div>
+              {screening.bot_contact_identifier && (
+                <span className="text-[11px] font-mono px-3 py-1 rounded-full bg-sky-50 dark:bg-sky-500/10 border border-sky-200 dark:border-sky-500/25 text-sky-900 dark:text-sky-200">
+                  Line: {screening.bot_contact_identifier}
+                </span>
+              )}
+            </div>
+
+            {(() => {
+              const intake = screening.intake_details_json;
+              const intakeItems: Array<[string, string, boolean?]> = [
+                [
+                  'Caller Name',
+                  formatProfileFieldText(
+                    intake?.caller_name || extracted?.candidate_name || screening.candidate_name
+                  ),
+                ],
+                [
+                  'Desired Job / Role',
+                  formatProfileFieldText(
+                    intake?.desired_job_role || extracted?.desired_job_role || screening.job_title
+                  ),
+                ],
+                [
+                  'Total Experience',
+                  formatProfileFieldText(intake?.total_experience || extracted?.total_experience),
+                ],
+                [
+                  'Current Company',
+                  formatProfileFieldText(intake?.current_company || extracted?.current_company),
+                ],
+                [
+                  'Location',
+                  formatProfileFieldText(intake?.current_location || extracted?.current_location),
+                ],
+                [
+                  'Current Salary',
+                  formatProfileFieldText(intake?.current_salary || extracted?.current_salary),
+                ],
+                [
+                  'Expected Salary',
+                  formatProfileFieldText(
+                    intake?.expected_salary ||
+                      extracted?.expected_salary ||
+                      extracted?.salary_expectation
+                  ),
+                ],
+                [
+                  'Notice / Availability',
+                  formatProfileFieldText(intake?.notice_period || extracted?.notice_period),
+                ],
+                [
+                  'What They Do at Current Company',
+                  formatProfileFieldText(
+                    intake?.current_work_summary || extracted?.current_work_summary
+                  ),
+                  true,
+                ],
+              ];
+              return (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  {intakeItems.map(([label, val, wide]) => (
+                    <div
+                      key={label}
+                      className={`p-3.5 rounded-2xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10 ${
+                        wide ? 'sm:col-span-2 lg:col-span-4' : ''
+                      }`}
+                    >
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-[#575A51] dark:text-gray-400">
+                        {label}
+                      </div>
+                      <div
+                        className={`mt-1 break-words ${
+                          val
+                            ? 'font-bold text-[#111215] dark:text-white'
+                            : 'font-medium text-[#575A51]/70 dark:text-gray-500 italic'
+                        }`}
+                      >
+                        {val || 'Not captured yet'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </section>
+        )}
 
         {/* 2. 10-POINT GROUNDED SCORECARD BREAKDOWN */}
         <section
@@ -1852,15 +1981,29 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
               }`}
             >
               {[
-                ['Notice Period', extracted.notice_period],
-                ['Current Location', extracted.current_location],
-                ['Total Experience', extracted.total_experience],
-                ['Relevant Experience', extracted.relevant_experience],
-                ['Current Company', extracted.current_company],
-                ['Salary Expectation', extracted.salary_expectation],
-                ['Job Interest', extracted.job_interest],
-                ['Joining Availability', extracted.joining_availability],
-              ].map(([label, val]) => (
+                ['Caller Name', formatProfileFieldText(extracted.candidate_name)],
+                ['Desired Job / Role', formatProfileFieldText(extracted.desired_job_role)],
+                ['Total Experience', formatProfileFieldText(extracted.total_experience)],
+                ['Current Company', formatProfileFieldText(extracted.current_company)],
+                ['Current Work / Role', formatProfileFieldText(extracted.current_work_summary)],
+                ['Current Location', formatProfileFieldText(extracted.current_location)],
+                ['Current Salary', formatProfileFieldText(extracted.current_salary)],
+                [
+                  'Expected Salary',
+                  formatProfileFieldText(extracted.expected_salary || extracted.salary_expectation),
+                ],
+                ['Notice Period', formatProfileFieldText(extracted.notice_period)],
+                ['Relevant Experience', formatProfileFieldText(extracted.relevant_experience)],
+                ['Job Interest', formatProfileFieldText(extracted.job_interest)],
+                ['Joining Availability', formatProfileFieldText(extracted.joining_availability)],
+              ]
+                .filter(([label, val]) => Boolean(val) || ![
+                  'Caller Name',
+                  'Desired Job / Role',
+                  'Current Work / Role',
+                  'Current Salary',
+                ].includes(label as string) || screening.call_direction === 'inbound')
+                .map(([label, val]) => (
                 <div
                   key={label}
                   className="p-3 rounded-xl bg-[#F8F9F5] dark:bg-white/[0.03] border border-[#E4E7DC] dark:border-white/10"

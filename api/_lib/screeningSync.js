@@ -4,6 +4,7 @@ import {
   fetchSarvamInteractions,
   fetchSarvamTranscript,
   fetchSarvamRecording,
+  normalizeSarvamAttemptId,
   normalizeSarvamTranscriptTurns,
   enrichTranscriptTranslations,
 } from './sarvamClient.js';
@@ -368,8 +369,97 @@ export async function processCompletedOrUpdatedAttempt({
     !screeningData.usage_finalized &&
     !['initiated', 'ringing', 'in_progress', 'queued'].includes(callStatus);
 
+  const normalizedDirection =
+    String(sarvamPayload?.channel_direction || screeningData.call_direction || '')
+      .trim()
+      .toLowerCase() === 'inbound'
+      ? 'inbound'
+      : 'outbound';
+  const isNewCallerCall = Boolean(screeningData.is_new_caller);
+  const resolvedAttemptId = normalizeSarvamAttemptId(
+    sarvamPayload?.attempt_id ?? screeningData.sarvam_attempt_id
+  );
+
+  const isGenericCallerName = (val) => {
+    const s = String(val || '').trim();
+    return !s || /^(candidate|unknown caller|inbound caller|new inbound caller(\s*\(.*\))?)$/i.test(s);
+  };
+  const isGenericIntakeTitle = (val) => {
+    const s = String(val || '').trim();
+    return !s || /^(general screening|inbound screening intake|inbound inquiry|general role inquiry)$/i.test(s);
+  };
+
+  const resolvedCandidateName =
+    extractedAnswers?.candidate_name &&
+    (normalizedDirection === 'inbound' || isNewCallerCall || isGenericCallerName(screeningData.candidate_name))
+      ? isGenericCallerName(screeningData.candidate_name) || isNewCallerCall
+        ? extractedAnswers.candidate_name
+        : screeningData.candidate_name
+      : screeningData.candidate_name;
+
+  const resolvedJobTitle =
+    extractedAnswers?.desired_job_role &&
+    (isNewCallerCall || !screeningData.job_id || isGenericIntakeTitle(screeningData.job_title))
+      ? extractedAnswers.desired_job_role
+      : screeningData.job_title;
+
+  const expectedPay =
+    extractedAnswers?.expected_salary || extractedAnswers?.salary_expectation || null;
+  const intakeDetailsSnapshot =
+    normalizedDirection === 'inbound' ||
+    extractedAnswers?.desired_job_role ||
+    extractedAnswers?.current_salary ||
+    extractedAnswers?.current_work_summary
+      ? {
+          caller_name:
+            extractedAnswers?.candidate_name ||
+            (!isGenericCallerName(resolvedCandidateName) ? resolvedCandidateName : null),
+          desired_job_role: extractedAnswers?.desired_job_role || null,
+          total_experience: extractedAnswers?.total_experience || null,
+          relevant_experience: extractedAnswers?.relevant_experience || null,
+          current_company: extractedAnswers?.current_company || null,
+          current_work_summary: extractedAnswers?.current_work_summary || null,
+          current_location: extractedAnswers?.current_location || null,
+          current_salary: extractedAnswers?.current_salary || null,
+          expected_salary: expectedPay,
+          notice_period: extractedAnswers?.notice_period || null,
+          preferred_language:
+            extractedAnswers?.preferred_language || detectedLanguage || null,
+          call_summary: screeningSummary || extractedAnswers?.screening_summary || null,
+        }
+      : screeningData.intake_details_json || null;
+
   const updatePayload = {
+    call_direction: normalizedDirection,
+    ...(typeof screeningData.is_new_caller === 'boolean'
+      ? { is_new_caller: screeningData.is_new_caller }
+      : {}),
+    ...(resolvedCandidateName ? { candidate_name: resolvedCandidateName } : {}),
+    ...(resolvedJobTitle ? { job_title: resolvedJobTitle } : {}),
+    ...(intakeDetailsSnapshot ? { intake_details_json: intakeDetailsSnapshot } : {}),
+    sarvam_attempt_id: resolvedAttemptId,
     sarvam_interaction_id: interactionId,
+    ...(sarvamPayload?.deployment_id || screeningData.sarvam_deployment_id
+      ? {
+          sarvam_deployment_id:
+            sarvamPayload?.deployment_id || screeningData.sarvam_deployment_id,
+        }
+      : {}),
+    ...(sarvamPayload?.app_version || screeningData.sarvam_app_version
+      ? {
+          sarvam_app_version:
+            Number(sarvamPayload?.app_version) || screeningData.sarvam_app_version || null,
+        }
+      : {}),
+    ...(sarvamPayload?.ended_by || screeningData.ended_by
+      ? { ended_by: sarvamPayload?.ended_by || screeningData.ended_by }
+      : {}),
+    ...(sarvamPayload?.bot_contact_identifier || screeningData.bot_contact_identifier
+      ? {
+          bot_contact_identifier:
+            sarvamPayload?.bot_contact_identifier || screeningData.bot_contact_identifier,
+        }
+      : {}),
     call_status: callStatus,
     call_duration: callDuration,
     call_started_at:
@@ -491,7 +581,14 @@ export async function syncScreeningWithSarvamIfNeeded(
     data.transcript_json.length > 0 &&
     data.callback_checked !== true;
 
-  if (!needsCallSync && !needsRecordingRetry && !needsScorecardBackfill && !needsCallbackBackfill) {
+  const needsIntakeBackfill =
+    isConnectedCallStatus(status) &&
+    String(data.call_direction || '').toLowerCase() === 'inbound' &&
+    Array.isArray(data.transcript_json) &&
+    data.transcript_json.length > 0 &&
+    !data.intake_details_json;
+
+  if (!needsCallSync && !needsRecordingRetry && !needsScorecardBackfill && !needsCallbackBackfill && !needsIntakeBackfill) {
     return { id: screeningDoc.id, ...data };
   }
 
@@ -547,8 +644,8 @@ export async function syncScreeningWithSarvamIfNeeded(
     };
   }
 
-  // Case A: We already have interaction_id and only need recording retry or scorecard backfill
-  if ((needsRecordingRetry || needsScorecardBackfill) && !needsCallSync) {
+  // Case A: We already have interaction_id and only need recording retry, scorecard backfill, or inbound intake backfill
+  if ((needsRecordingRetry || needsScorecardBackfill || needsIntakeBackfill) && !needsCallSync) {
     return await processCompletedOrUpdatedAttempt({
       db,
       screeningDocRef: screeningDoc.ref,
@@ -558,6 +655,7 @@ export async function syncScreeningWithSarvamIfNeeded(
         status: data.call_status,
         duration: data.call_duration,
         final_agent_variables: data.final_agent_variables,
+        channel_direction: data.call_direction || 'outbound',
       },
       allowShortRecordingWait: false,
     });
@@ -619,17 +717,21 @@ export async function syncScreeningWithSarvamIfNeeded(
           : [];
     }
 
-    const targetAttemptId = String(data.sarvam_attempt_id || '').trim().toLowerCase();
-    const matchedAttempt = targetAttemptId
-      ? items.find((item) => {
-          const itemId = String(
-            item?.attempt_id || item?.outbound_attempt_id || item?.id || ''
-          )
-            .trim()
-            .toLowerCase();
-          return itemId && itemId === targetAttemptId;
-        })
-      : null;
+    const targetAttemptId = String(normalizeSarvamAttemptId(data.sarvam_attempt_id) || '')
+      .trim()
+      .toLowerCase();
+    const targetInteractionId = String(data.sarvam_interaction_id || '').trim();
+    const matchedAttempt =
+      items.find((item) => {
+        const itemAttempt = normalizeSarvamAttemptId(
+          item?.attempt_id || item?.outbound_attempt_id || item?.id
+        );
+        if (targetAttemptId && itemAttempt && itemAttempt.toLowerCase() === targetAttemptId) {
+          return true;
+        }
+        const itemInteraction = String(item?.interaction_id || '').trim();
+        return Boolean(targetInteractionId && itemInteraction && itemInteraction === targetInteractionId);
+      }) || null;
 
     if (!matchedAttempt) {
       return await reconcileStaleCallIfNeeded();
@@ -695,8 +797,17 @@ export async function syncScreeningWithSarvamIfNeeded(
       screeningDocRef: screeningDoc.ref,
       screeningData: data,
       sarvamPayload: {
-        attempt_id: matchedAttempt.attempt_id || matchedAttempt.id || data.sarvam_attempt_id,
+        attempt_id: normalizeSarvamAttemptId(
+          matchedAttempt.attempt_id || matchedAttempt.id || data.sarvam_attempt_id
+        ),
         interaction_id: matchedAttempt.interaction_id || null,
+        channel_direction:
+          matchedAttempt.channel_direction || data.call_direction || 'outbound',
+        deployment_id: matchedAttempt.deployment_id || data.sarvam_deployment_id || null,
+        app_version: matchedAttempt.app_version || data.sarvam_app_version || null,
+        ended_by: matchedAttempt.ended_by || data.ended_by || null,
+        bot_contact_identifier:
+          matchedAttempt.bot_contact_identifier || data.bot_contact_identifier || null,
         status: rawAttemptStatus,
         duration:
           matchedInteraction?.duration_in_seconds ??

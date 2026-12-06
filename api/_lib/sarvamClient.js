@@ -582,6 +582,13 @@ function buildInteractionPathVariants(resource, interactionId) {
   return rawPath === encodedPath ? [rawPath] : [rawPath, encodedPath];
 }
 
+export function normalizeSarvamAttemptId(rawAttemptId) {
+  const s = String(rawAttemptId || '').trim();
+  if (!s) return null;
+  if (/^(no_job_id|none|null|undefined|n\/a|-)$/i.test(s)) return null;
+  return s;
+}
+
 export async function fetchSarvamAttempts({ startDatetime, endDatetime, page = 1, pageSize = 50, appId = null }) {
   const params = new URLSearchParams();
   if (startDatetime) params.set('start_datetime', startDatetime);

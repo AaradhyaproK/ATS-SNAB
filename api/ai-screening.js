@@ -10,6 +10,7 @@ import {
   getSarvamConfig,
   getSarvamAgentRuntimeInfo,
   normalizePhoneToE164,
+  normalizeSarvamAttemptId,
   normalizeSarvamLanguage,
   createSarvamOutboundCall,
   verifySarvamWebhookSignature,
@@ -50,6 +51,12 @@ import {
   processCompletedOrUpdatedAttempt,
   syncScreeningWithSarvamIfNeeded,
 } from './_lib/screeningSync.js';
+import {
+  handleInboundOnStartFallback,
+  ingestRecentInboundSarvamAttempts,
+  isInboundSarvamPayload,
+  upsertInboundScreeningFromSarvamPayload,
+} from './_lib/inboundScreening.js';
 
 export const config = {
   api: {
@@ -179,6 +186,8 @@ function serializeScreeningForClient(docData) {
 
   return {
     ...safeFields,
+    call_direction: safeFields.call_direction === 'inbound' ? 'inbound' : 'outbound',
+    is_new_caller: Boolean(safeFields.is_new_caller),
     failure_reason: cleanFailureReason(safeFields.failure_reason),
     callback_suggested_iso: normalizeTs(safeFields.callback_suggested_iso),
     scheduled_for: normalizeTs(safeFields.scheduled_for),
@@ -1517,7 +1526,7 @@ export async function resolveOnStartScreeningDoc(db, body = {}, query = {}) {
     if (docSnap.exists) return docSnap;
   }
 
-  const attemptId = String(body.attempt_id || query?.attempt_id || '').trim();
+  const attemptId = normalizeSarvamAttemptId(body.attempt_id || query?.attempt_id);
   if (attemptId) {
     const qSnap = await db
       .collection('ai_screenings')
@@ -1525,6 +1534,23 @@ export async function resolveOnStartScreeningDoc(db, body = {}, query = {}) {
       .limit(1)
       .get();
     if (!qSnap.empty) return qSnap.docs[0];
+  }
+
+  const interactionId = String(body.interaction_id || query?.interaction_id || '').trim();
+  if (interactionId) {
+    const qSnap = await db
+      .collection('ai_screenings')
+      .where('sarvam_interaction_id', '==', interactionId)
+      .limit(1)
+      .get();
+    if (!qSnap.empty) return qSnap.docs[0];
+  }
+
+  // For genuine inbound calls (channel_direction === 'inbound' or attempt_id === 'NO_JOB_ID'),
+  // let handleInboundOnStartFallback resolve the caller against candidate DB and open a fresh inbound record
+  // rather than reusing a previously completed outbound screening doc.
+  if (isInboundSarvamPayload(body, query)) {
+    return null;
   }
 
   const rawPhone =
@@ -1573,7 +1599,8 @@ async function handleOnStart(req, res) {
 
   const snap = await resolveOnStartScreeningDoc(db, body, req.query);
   if (!snap) {
-    throw new HttpError(404, 'Screening context not found for on-start hook.', 'SCREENING_NOT_FOUND');
+    const inboundResponse = await handleInboundOnStartFallback({ db, body, query: req.query });
+    return res.status(200).json(inboundResponse);
   }
 
   const data = snap.data();
@@ -1595,13 +1622,31 @@ async function handleOnStart(req, res) {
     preferredLanguage: data.language || 'English',
     maxDurationSeconds: data.max_duration_seconds || 180,
   });
+  const isInbound = data.call_direction === 'inbound' || isInboundSarvamPayload(body, req.query);
+  const enrichedVars = {
+    ...vars,
+    ...(isInbound
+      ? {
+          call_direction: 'inbound',
+          channel_direction: 'inbound',
+          is_new_caller: data.is_new_caller ? 'true' : 'false',
+          caller_known: data.is_new_caller ? 'false' : 'true',
+          caller_type: data.is_new_caller ? 'new_caller' : 'existing_candidate',
+          candidate_exists: data.is_new_caller ? 'false' : 'true',
+        }
+      : {
+          call_direction: 'outbound',
+          is_new_caller: 'false',
+          caller_known: 'true',
+        }),
+  };
 
   return res.status(200).json({
     success: true,
-    ...vars,
-    user_name: vars.candidate_name,
+    ...enrichedVars,
+    user_name: enrichedVars.candidate_name || '',
     resume_summary: data.sanitized_context_json?.resume_summary || '',
-    agent_variables: vars,
+    agent_variables: enrichedVars,
   });
 }
 
@@ -1722,8 +1767,9 @@ async function handleWebhook(req, res) {
     secret: cfg.webhookSecret,
   });
 
-  const attemptId = String(body?.attempt_id || '').trim() || null;
+  const attemptId = normalizeSarvamAttemptId(body?.attempt_id);
   const interactionId = String(body?.interaction_id || '').trim() || null;
+  const isInboundWebhook = isInboundSarvamPayload(body, req.query);
   const webhookStatus = String(body?.status || body?.connectivity_status || body?.completion_status || 'unknown').trim();
   const metadataScreeningId = String(body?.webhook_config?.metadata?.screening_id || '').trim() || null;
 
@@ -1736,7 +1782,7 @@ async function handleWebhook(req, res) {
 
   // Sarvam /outbounds/v1 webhooks with inline `webhook_config.url` arrive unsigned (no Sarvam-Signature).
   // Never trust an unsigned body directly: if signature headers are absent and a real attempt_id matches
-  // an existing screening record, treat it only as a wake-up signal and verify via Sarvam Analytics API.
+  // an existing screening record (or inbound interaction_id is verified via Sarvam Analytics), verify via Analytics API.
   if (!sigCheck.valid) {
     let matchedUnsignedSnap = null;
     if (!hasSignedHeaders && (attemptId || metadataScreeningId)) {
@@ -1748,6 +1794,58 @@ async function handleWebhook(req, res) {
       const storedAttemptId = candidateSnap?.data()?.sarvam_attempt_id;
       if (candidateSnap && attemptId && storedAttemptId === attemptId) {
         matchedUnsignedSnap = candidateSnap;
+      }
+    }
+
+    if (!matchedUnsignedSnap && !hasSignedHeaders && isInboundWebhook && interactionId && cfg.configured) {
+      try {
+        const nowMs = Date.now();
+        const startIso = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+        const endIso = new Date(nowMs + 120_000).toISOString();
+        const resAttempts = await fetchSarvamAttempts({
+          startDatetime: startIso,
+          endDatetime: endIso,
+          page: 1,
+          pageSize: 50,
+          appId: cfg.appId,
+        });
+        const items = Array.isArray(resAttempts?.items) ? resAttempts.items : Array.isArray(resAttempts) ? resAttempts : [];
+        const verifiedAttempt = items.find(
+          (it) =>
+            String(it?.channel_direction || '').toLowerCase() === 'inbound' &&
+            String(it?.interaction_id || '').trim() === interactionId
+        );
+        if (verifiedAttempt) {
+          const syncedInbound = await upsertInboundScreeningFromSarvamPayload({
+            db,
+            sarvamPayload: verifiedAttempt,
+            allowShortRecordingWait: true,
+          });
+          await eventRef.set({
+            id: eventHash,
+            screening_id: syncedInbound?.id || null,
+            sarvam_attempt_id: null,
+            sarvam_interaction_id: interactionId,
+            event_type: 'sarvam_inbound_webhook_analytics_verified',
+            status: webhookStatus,
+            signature_valid: false,
+            processing_status: 'processed',
+            received_at: getServerTimestamp(),
+            received_at_ms: Date.now(),
+            processed_at: getServerTimestamp(),
+          }, { merge: true }).catch(() => {});
+          return res.status(200).json({
+            received: true,
+            verifiedVia: 'sarvam_analytics_api',
+            callDirection: 'inbound',
+            eventId: eventHash,
+            screeningId: syncedInbound?.id || null,
+            callStatus: syncedInbound?.call_status || null,
+            recordingStatus: syncedInbound?.recording_status || null,
+          });
+        }
+      } catch {
+        // Fall through to 401 below
       }
     }
 
@@ -1861,6 +1959,33 @@ async function handleWebhook(req, res) {
   });
 
   if (!screeningSnap) {
+    if (isInboundWebhook || (interactionId && !attemptId && !metadataScreeningId)) {
+      const createdInbound = await upsertInboundScreeningFromSarvamPayload({
+        db,
+        sarvamPayload: body,
+        allowShortRecordingWait: true,
+      });
+      await eventRef.set(
+        {
+          screening_id: createdInbound?.id || null,
+          processing_status: 'processed',
+          event_type: 'sarvam_inbound_webhook',
+          processed_at: getServerTimestamp(),
+        },
+        { merge: true }
+      );
+      return res.status(200).json({
+        received: true,
+        matched: true,
+        createdInbound: true,
+        callDirection: 'inbound',
+        eventId: eventHash,
+        screeningId: createdInbound?.id || null,
+        callStatus: createdInbound?.call_status || null,
+        recordingStatus: createdInbound?.recording_status || null,
+      });
+    }
+
     await eventRef.set(
       {
         processing_status: 'orphaned',
@@ -2733,7 +2858,7 @@ async function handleUsage(req, res) {
   const sarvamCfg = getSarvamConfig();
   const { dayKey, monthKey } = getDateKeys();
 
-  const [dailySnap, monthlySnap, recentSnap, teamSettings] = await Promise.all([
+  const [dailySnap, monthlySnap, recentSnap, sharedInboundSnap, adminInboundSnap, teamSettings] = await Promise.all([
     db.collection('ai_screening_usage_daily').doc(`${actor.teamId}_${dayKey}`).get(),
     db.collection('ai_screening_usage').doc(`${actor.teamId}_${monthKey}`).get(),
     db
@@ -2741,10 +2866,59 @@ async function handleUsage(req, res) {
       .where('team_id', '==', actor.teamId)
       .limit(100)
       .get(),
+    db
+      .collection('ai_screenings')
+      .where('team_id', '==', 'inbound_shared')
+      .limit(30)
+      .get()
+      .catch(() => ({ docs: [] })),
+    actor.isAdmin
+      ? db
+          .collection('ai_screenings')
+          .where('call_direction', '==', 'inbound')
+          .limit(50)
+          .get()
+          .catch(() => ({ docs: [] }))
+      : Promise.resolve({ docs: [] }),
     getTeamScreeningSettings(db, actor.teamId),
   ]);
 
-  const sortedDocs = [...recentSnap.docs].sort(
+  const combinedDocMap = new Map();
+  for (const d of [...(recentSnap?.docs || []), ...(sharedInboundSnap?.docs || []), ...(adminInboundSnap?.docs || [])]) {
+    if (d && d.id && !combinedDocMap.has(d.id)) {
+      combinedDocMap.set(d.id, d);
+    }
+  }
+
+  const syncedById = new Map();
+  let hadStatusTransition = false;
+
+  // Automatically discover & ingest recent inbound calls from Sarvam Analytics (channel_direction === 'inbound')
+  const forceInboundSync = req.query?.refresh === '1' || req.query?.sync === '1';
+  if (sarvamCfg.configured) {
+    const ingestedInbound = await ingestRecentInboundSarvamAttempts({
+      db,
+      actorTeamId: actor.teamId,
+      sarvamCfg,
+      existingDocs: Array.from(combinedDocMap.values()),
+      force: forceInboundSync,
+    }).catch(() => []);
+
+    for (const item of ingestedInbound) {
+      if (item?.id) {
+        syncedById.set(item.id, item);
+        if (!combinedDocMap.has(item.id)) {
+          combinedDocMap.set(item.id, {
+            id: item.id,
+            data: () => item,
+          });
+        }
+        hadStatusTransition = true;
+      }
+    }
+  }
+
+  const sortedDocs = Array.from(combinedDocMap.values()).sort(
     (a, b) => (Number(b.data()?.created_at_ms) || 0) - (Number(a.data()?.created_at_ms) || 0)
   );
 
@@ -2752,6 +2926,7 @@ async function handleUsage(req, res) {
   const nowMs = Date.now();
   const docsToSync = sortedDocs
     .filter((d) => {
+      if (syncedById.has(d.id)) return false;
       const row = d.data() || {};
       const st = String(row.call_status || '').toLowerCase();
       const recSt = String(row.recording_status || '').toLowerCase();
@@ -2761,13 +2936,11 @@ async function handleUsage(req, res) {
         ACTIVE_CALL_STATUSES.has(st) ||
         recSt === 'processing' ||
         (Boolean(row.needs_analytics_verify) && nowMs - (Number(row.created_at_ms) || 0) < 30 * 60_000) ||
-        (st === 'completed' && Array.isArray(row.transcript_json) && row.transcript_json.length > 0 && row.callback_checked !== true)
+        (st === 'completed' && Array.isArray(row.transcript_json) && row.transcript_json.length > 0 && row.callback_checked !== true) ||
+        (row.call_direction === 'inbound' && Array.isArray(row.transcript_json) && row.transcript_json.length > 0 && !row.intake_details_json)
       );
     })
     .slice(0, 12);
-
-  const syncedById = new Map();
-  let hadStatusTransition = false;
 
   if (docsToSync.length > 0 && sarvamCfg.configured) {
     const preloadedAttemptsByApp = new Map();
