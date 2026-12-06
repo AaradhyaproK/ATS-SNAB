@@ -777,7 +777,7 @@ export function buildSarvamAgentVariables({
     preferred_voice_gender: 'female',
     opening_greeting: openingGreeting,
     language_check_prompt:
-      `In your very first opening line (${openingGreeting}), confirm it is a good time AND ask which language they prefer (English, Hindi, or Marathi). Switch immediately to that language in a natural female voice, complete within ${targetMinutes} minutes (${safeMaxDuration}s max), and call end_call before ${safeMaxDuration}s.`,
+      `In your very first opening line (${openingGreeting}), confirm it is a good time AND ask which language they prefer (English, Hindi, or Marathi). If the candidate says they are busy or asks for a callback, politely ask what date and exact time works best to call back, confirm you will schedule the recall, and call end_call right away. Otherwise switch immediately to their chosen language in a natural female voice, complete within ${targetMinutes} minutes (${safeMaxDuration}s max), and call end_call before ${safeMaxDuration}s.`,
     max_duration_seconds: String(safeMaxDuration),
     target_duration_minutes: String(targetMinutes),
     soft_wrap_up_seconds: String(softWrapUpSeconds),
@@ -802,9 +802,261 @@ export function createEmptyExtractedAnswers(preferredLanguage = null) {
     joining_availability: null,
     preferred_language: preferredLanguage || null,
     candidate_questions: [],
+    callback_requested: false,
+    callback_time_text: null,
+    callback_suggested_iso: null,
+    callback_suggested_ms: null,
     screening_summary: '',
     follow_up_required: true,
     qa_pairs: [],
+  };
+}
+
+const IST_OFFSET_MS = 330 * 60 * 1000;
+
+function formatIstReferenceString(referenceMs = Date.now()) {
+  const ist = new Date(referenceMs + IST_OFFSET_MS);
+  const pad = (n) => String(n).padStart(2, '0');
+  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  return `${days[ist.getUTCDay()]} ${ist.getUTCFullYear()}-${pad(ist.getUTCMonth() + 1)}-${pad(
+    ist.getUTCDate()
+  )} ${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())} IST`;
+}
+
+function makeIstTimestampMs(year, month, day, hour24, minute) {
+  return Date.UTC(year, month, day, hour24, minute, 0, 0) - IST_OFFSET_MS;
+}
+
+export function parseCallbackTimeExpressionIst(rawText, referenceMs = Date.now()) {
+  const original = String(rawText || '').trim();
+  if (!original) return null;
+
+  // Normalize Devanagari digits to ASCII for reliable Hindi/Marathi time parsing
+  const asciiDigits = original.replace(/[०-९]/g, (d) => String(d.charCodeAt(0) - 0x0966));
+  const lower = asciiDigits.toLowerCase();
+
+  // 1. Relative offsets ("in 30 minutes", "after 2 hours", "2 घंटे बाद", "30 मिनिटांनी", "half an hour")
+  if (/(half an hour|aadha ghanta|आधा घं?टा|अर्धा तास|अर्ध्या तासा)/i.test(lower)) {
+    const ms = Math.ceil((referenceMs + 30 * 60_000) / (5 * 60_000)) * (5 * 60_000);
+    return { ms, iso: new Date(ms).toISOString() };
+  }
+
+  const relMinMatch = lower.match(
+    /(?:after|in|post|बा[दद]|नंतर|मे[ं]?|within)?\s*(\d{1,3})\s*(?:mins?|minutes?|मिनट(?:ों|ां)?|मिनिट(?:े|ां|ा)?(?:नी)?)(?=$|[\s,.;!?])/i
+  );
+  if (relMinMatch) {
+    const mins = Number(relMinMatch[1]);
+    if (mins >= 5 && mins <= 360) {
+      const ms = referenceMs + mins * 60_000;
+      return { ms, iso: new Date(ms).toISOString() };
+    }
+  }
+
+  const relHrMatch = lower.match(
+    /(?:after|in|post)?\s*(\d{1,2})\s*(?:hrs?|hours?|ghante?|घंटे?|तास(?:ा|ां)?(?:नी)?)(?=$|[\s,.;!?])/i
+  );
+  if (relHrMatch) {
+    const hrs = Number(relHrMatch[1]);
+    if (hrs >= 1 && hrs <= 48) {
+      const ms = referenceMs + hrs * 3600_000;
+      return { ms, iso: new Date(ms).toISOString() };
+    }
+  }
+
+  // 2. Absolute day offset + clock time / part-of-day in IST
+  const refIst = new Date(referenceMs + IST_OFFSET_MS);
+  let dayOffset = 0;
+
+  if (/(day after tomorrow|parso|परसों|परवा)/i.test(lower)) {
+    dayOffset = 2;
+  } else if (/(tomorrow|tmrw|tommorow|tomorow|\bkal\b|कल|उद्या|udya)/i.test(lower)) {
+    dayOffset = 1;
+  } else {
+    const weekdayMap = [
+      { re: /(sunday|रविवार)/i, dow: 0 },
+      { re: /(monday|सोमवार)/i, dow: 1 },
+      { re: /(tuesday|मंगलवार)/i, dow: 2 },
+      { re: /(wednesday|बुधवार)/i, dow: 3 },
+      { re: /(thursday|गुरुवार)/i, dow: 4 },
+      { re: /(friday|शुक्रवार)/i, dow: 5 },
+      { re: /(saturday|शनिवार)/i, dow: 6 },
+    ];
+    for (const wd of weekdayMap) {
+      if (wd.re.test(lower)) {
+        const diff = (wd.dow - refIst.getUTCDay() + 7) % 7;
+        dayOffset = diff === 0 ? 7 : diff;
+        break;
+      }
+    }
+  }
+
+  const hasEvening =
+    /(evening|tonight|night|\bshaam\b|शाम|संध्याकाळ|sandhyakal|रात|रात्री)/i.test(lower);
+  const hasAfternoon = /(afternoon|lunch|\bdopahar\b|दोपहर|दुपार|dupar)/i.test(lower);
+  const hasMorning = /(morning|\bsubah\b|सुबह|सकाळ|sakal)/i.test(lower);
+
+  const timeMatch = lower.match(
+    /(?:(?:at|around|after|by|post|around)\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?)|(?:(\d{1,2}):(\d{2})\s*(a\.?m\.?|p\.?m\.?)?)|(?:(\d{1,2})(?:[.:](\d{2}))?\s*(a\.?m\.?|p\.?m\.?|baje|बजे|wajta|vajta|वाजता))/i
+  );
+
+  let hour24 = null;
+  let minute = 0;
+  let explicitMeridiem = '';
+
+  if (timeMatch) {
+    const rawHour = Number(timeMatch[1] || timeMatch[4] || timeMatch[7]);
+    const rawMin = Number(timeMatch[2] || timeMatch[5] || timeMatch[8] || 0);
+    explicitMeridiem = String(timeMatch[3] || timeMatch[6] || timeMatch[9] || '').toLowerCase();
+    if (Number.isFinite(rawHour) && rawHour >= 0 && rawHour <= 23 && rawMin >= 0 && rawMin < 60) {
+      hour24 = rawHour;
+      minute = rawMin;
+      if (/p\.?m\.?/.test(explicitMeridiem)) {
+        if (hour24 < 12) hour24 += 12;
+      } else if (/a\.?m\.?/.test(explicitMeridiem)) {
+        if (hour24 === 12) hour24 = 0;
+      } else if (hasEvening || hasAfternoon) {
+        if (hour24 < 12) hour24 += 12;
+      } else if (hasMorning) {
+        if (hour24 === 12) hour24 = 0;
+      } else if (hour24 >= 1 && hour24 <= 7) {
+        hour24 += 12;
+      }
+    }
+  } else if (hasMorning) {
+    hour24 = 10;
+    minute = 30;
+  } else if (hasAfternoon) {
+    hour24 = 14;
+    minute = 30;
+  } else if (hasEvening) {
+    hour24 = 17;
+    minute = 30;
+  } else if (dayOffset > 0) {
+    hour24 = 11;
+    minute = 0;
+  }
+
+  if (hour24 === null) {
+    return null;
+  }
+
+  let candidateMs = makeIstTimestampMs(
+    refIst.getUTCFullYear(),
+    refIst.getUTCMonth(),
+    refIst.getUTCDate() + dayOffset,
+    hour24,
+    minute
+  );
+
+  // If "today" clock time already passed, smartly roll to PM or next day
+  if (dayOffset === 0 && candidateMs <= referenceMs + 2 * 60_000) {
+    if (!explicitMeridiem && !hasMorning && hour24 >= 8 && hour24 <= 11) {
+      const pmMs = makeIstTimestampMs(
+        refIst.getUTCFullYear(),
+        refIst.getUTCMonth(),
+        refIst.getUTCDate(),
+        hour24 + 12,
+        minute
+      );
+      candidateMs = pmMs > referenceMs + 2 * 60_000 ? pmMs : candidateMs + 24 * 3600_000;
+    } else {
+      candidateMs += 24 * 3600_000;
+    }
+  }
+
+  return { ms: candidateMs, iso: new Date(candidateMs).toISOString() };
+}
+
+export function extractCallbackSuggestionFromTranscript(
+  transcriptTurns = [],
+  finalAgentVariables = {},
+  referenceMs = Date.now()
+) {
+  const vars = finalAgentVariables && typeof finalAgentVariables === 'object' ? finalAgentVariables : {};
+  const varRequested =
+    vars.callback_requested === true ||
+    String(vars.callback_requested || '').toLowerCase() === 'true' ||
+    String(vars.call_outcome || '').toLowerCase() === 'callback_requested';
+  const varTimeText = String(
+    vars.callback_time || vars.preferred_callback_time || vars.callback_time_text || ''
+  ).trim();
+
+  if (varRequested || varTimeText) {
+    const resolved = parseCallbackTimeExpressionIst(varTimeText, referenceMs);
+    return {
+      callback_requested: true,
+      callback_time_text: varTimeText || 'Candidate requested callback',
+      callback_suggested_iso: resolved?.iso || null,
+      callback_suggested_ms: resolved?.ms || null,
+    };
+  }
+
+  const turns = Array.isArray(transcriptTurns) ? transcriptTurns : [];
+  const candidateTurns = turns.filter((t) => t?.speaker === 'candidate');
+  if (candidateTurns.length === 0) {
+    return {
+      callback_requested: false,
+      callback_time_text: null,
+      callback_suggested_iso: null,
+      callback_suggested_ms: null,
+    };
+  }
+
+  // If the candidate had a substantive multi-question interview (>3 substantive candidate answers),
+  // ignore incidental time phrases unless they explicitly refused the call at the start.
+  const deferRegex =
+    /(call\s*(?:me\s*)?(?:back|later|again|tomorrow|tonight|evening|after|at\s*\d)|callback|call\s*after|not\s+a\s+good\s+time|bad\s+time|busy\s+(?:right\s+now|now|at\s+work|in\s+a\s+meeting)|in\s+a\s+meeting|i['’]?m\s+driving|currently\s+driving|call\s+me\s+(?:in|around)\s+\d|reschedule\s+(?:the\s+)?call|talk\s+later|speak\s+later|baad\s*me(?:in)?\s*(?:call|baat)|kal\s*(?:call|baat)|udya\s*(?:call|bolu)|nanter\s*call|busy\s*(?:ahe|aahe|hoon|hu)|बाद\s*में\s*(?:कॉल|फोन|बात)|व्यस्त\s*(?:हूँ|हूं)|मीटिंग\s*में|नंतर\s*(?:कॉल|फोन)|उद्या\s*(?:कॉल|सकाळी|दुपारी|संध्याकाळी)|कल\s*(?:कॉल|सुबह|दोपहर|शाम))/i;
+
+  const matchedTexts = [];
+  for (const turn of candidateTurns) {
+    const combined = [turn.english_translation, turn.original_text].filter(Boolean).join(' ').trim();
+    if (!combined) continue;
+    if (deferRegex.test(combined)) {
+      matchedTexts.push(combined);
+    }
+  }
+
+  // Also check if candidate gave a standalone time reply right after AI asked "when should we call back?"
+  for (let i = 1; i < turns.length; i += 1) {
+    const prev = turns[i - 1];
+    const curr = turns[i];
+    if (prev?.speaker !== 'ai' || curr?.speaker !== 'candidate') continue;
+    const prevText = [prev.english_translation, prev.original_text].filter(Boolean).join(' ');
+    if (/(what\s*time|which\s*time|when\s*(?:can|should)\s*(?:i|we)\s*call|callback|reschedule|कब\s*कॉल|कितने\s*बजे|केव्हा\s*कॉल|कधी\s*कॉल)/i.test(prevText)) {
+      const replyText = [curr.english_translation, curr.original_text].filter(Boolean).join(' ').trim();
+      if (replyText) matchedTexts.push(replyText);
+    }
+  }
+
+  if (matchedTexts.length === 0) {
+    return {
+      callback_requested: false,
+      callback_time_text: null,
+      callback_suggested_iso: null,
+      callback_suggested_ms: null,
+    };
+  }
+
+  // Prefer parsing English translation / full text across matched candidate callback turns
+  const bestCandidateTurn = matchedTexts[matchedTexts.length - 1];
+  const combinedText = candidateTurns
+    .map((t) => [t.english_translation, t.original_text].filter(Boolean).join(' '))
+    .join(' ');
+  const resolved =
+    parseCallbackTimeExpressionIst(bestCandidateTurn, referenceMs) ||
+    parseCallbackTimeExpressionIst(combinedText, referenceMs);
+
+  const snippet = (candidateTurns[candidateTurns.length - 1]?.english_translation ||
+    candidateTurns[candidateTurns.length - 1]?.original_text ||
+    bestCandidateTurn)
+    .trim()
+    .slice(0, 140);
+
+  return {
+    callback_requested: true,
+    callback_time_text: snippet || 'Candidate asked to call back later',
+    callback_suggested_iso: resolved?.iso || null,
+    callback_suggested_ms: resolved?.ms || null,
   };
 }
 
@@ -884,8 +1136,26 @@ export function buildDeterministicGroundedScorecard({
   candidateContext = {},
 }) {
   const candidateTurns = (transcriptTurns || []).filter((t) => t.speaker === 'candidate');
+  const qaPairs = Array.isArray(extractedAnswers?.qa_pairs) ? extractedAnswers.qa_pairs : [];
+  const answeredPairs = qaPairs.filter((p) => p?.answered && p?.candidate_answer);
   if (
-    !['connected', 'completed', 'disconnected', 'consent_declined'].includes(callStatus) ||
+    callStatus === 'callback_requested' &&
+    answeredPairs.length <= 1
+  ) {
+    return {
+      overall_score: 0,
+      max_score: 10,
+      score_band: 'Not Evaluated',
+      verdict_headline: extractedAnswers?.callback_time_text
+        ? `Candidate asked for callback (${extractedAnswers.callback_time_text}).`
+        : 'Candidate requested a callback before screening started.',
+      dimensions: [],
+      evaluated_at: new Date().toISOString(),
+      scorer: 'not_evaluated',
+    };
+  }
+  if (
+    !['connected', 'completed', 'disconnected', 'consent_declined', 'callback_requested'].includes(callStatus) ||
     candidateTurns.length === 0
   ) {
     return {
@@ -916,8 +1186,6 @@ export function buildDeterministicGroundedScorecard({
     )
   );
 
-  const qaPairs = Array.isArray(extractedAnswers?.qa_pairs) ? extractedAnswers.qa_pairs : [];
-  const answeredPairs = qaPairs.filter((p) => p?.answered && p?.candidate_answer);
   const answerRatio = qaPairs.length > 0 ? answeredPairs.length / qaPairs.length : Math.min(1, candidateTurns.length / 6);
   const avgTurnWords =
     candidateTurns.reduce((sum, t) => sum + String(t.original_text || '').split(/\s+/).filter(Boolean).length, 0) /
@@ -999,12 +1267,19 @@ export async function extractStructuredScreeningResult({
   questions,
   candidateContext,
   preferredLanguage,
+  callReferenceMs = Date.now(),
 }) {
   const candidateTurns = (transcriptTurns || []).filter((t) => t.speaker === 'candidate');
   const vars = finalAgentVariables && typeof finalAgentVariables === 'object' ? finalAgentVariables : {};
 
+  const deterministicCallback = extractCallbackSuggestionFromTranscript(
+    transcriptTurns,
+    vars,
+    callReferenceMs
+  );
+
   // Do NOT fabricate answers when call didn't connect or candidate did not speak
-  if (!['connected', 'completed', 'disconnected', 'consent_declined'].includes(callStatus) || candidateTurns.length === 0) {
+  if (!['connected', 'completed', 'disconnected', 'consent_declined', 'callback_requested'].includes(callStatus) || candidateTurns.length === 0) {
     const empty = createEmptyExtractedAnswers(preferredLanguage);
     const reasonText =
       callStatus === 'no_answer'
@@ -1061,9 +1336,19 @@ export async function extractStructuredScreeningResult({
         cleanStrOrNull(vars.preferred_language) ||
         (preferredLanguage && preferredLanguage !== 'Auto' ? preferredLanguage : null),
       candidate_questions: toStringArray(vars.candidate_questions, 10),
+      callback_requested: deterministicCallback.callback_requested,
+      callback_time_text: deterministicCallback.callback_time_text,
+      callback_suggested_iso: deterministicCallback.callback_suggested_iso,
+      callback_suggested_ms: deterministicCallback.callback_suggested_ms,
       screening_summary:
         cleanStrOrNull(vars.call_summary) ||
-        `Screening call captured ${candidateTurns.length} candidate responses.`,
+        (deterministicCallback.callback_requested
+          ? `Candidate requested a callback${
+              deterministicCallback.callback_time_text
+                ? `: ${deterministicCallback.callback_time_text}`
+                : ''
+            }.`
+          : `Screening call captured ${candidateTurns.length} candidate responses.`),
       follow_up_required: true,
       qa_pairs: [],
     };
@@ -1108,6 +1393,9 @@ STRICT ACCURACY RULES:
     "joining_availability": string | null,
     "preferred_language": string | null,
     "candidate_questions": string[],
+    "callback_requested": boolean,
+    "callback_time_text": string | null,
+    "callback_suggested_iso": string | null,
     "screening_summary": string,
     "follow_up_required": boolean,
     "qa_pairs": [
@@ -1148,6 +1436,7 @@ STRICT ACCURACY RULES:
 
   const userPrompt = JSON.stringify(
     {
+      call_timestamp_ist: formatIstReferenceString(callReferenceMs),
       job_title: candidateContext?.job_title || null,
       required_skills: candidateContext?.required_skills || [],
       required_experience: candidateContext?.required_experience || null,
@@ -1199,6 +1488,26 @@ STRICT ACCURACY RULES:
         cleanStrOrNull(ea.preferred_language) ||
         (preferredLanguage && preferredLanguage !== 'Auto' ? preferredLanguage : null),
       candidate_questions: toStringArray(ea.candidate_questions, 10),
+      ...(() => {
+        const llmRequested = Boolean(ea.callback_requested) || deterministicCallback.callback_requested;
+        const llmTimeText = cleanStrOrNull(ea.callback_time_text) || deterministicCallback.callback_time_text;
+        const llmIsoRaw = cleanStrOrNull(ea.callback_suggested_iso);
+        const llmParsedMs = llmIsoRaw ? Date.parse(llmIsoRaw) : NaN;
+        const resolvedFromText =
+          (!Number.isFinite(llmParsedMs) && llmTimeText
+            ? parseCallbackTimeExpressionIst(llmTimeText, callReferenceMs)
+            : null) || null;
+        const finalMs = Number.isFinite(llmParsedMs)
+          ? llmParsedMs
+          : resolvedFromText?.ms || deterministicCallback.callback_suggested_ms || null;
+        const finalIso = finalMs ? new Date(finalMs).toISOString() : null;
+        return {
+          callback_requested: llmRequested,
+          callback_time_text: llmTimeText,
+          callback_suggested_iso: finalIso,
+          callback_suggested_ms: finalMs,
+        };
+      })(),
       screening_summary: String(ea.screening_summary || ss.candidate_experience_summary || '').trim(),
       follow_up_required: ea.follow_up_required !== undefined ? Boolean(ea.follow_up_required) : true,
       qa_pairs: Array.isArray(ea.qa_pairs)
@@ -1240,6 +1549,10 @@ STRICT ACCURACY RULES:
   } catch (err) {
     console.warn('[AnswerExtractor] Bedrock extraction fallback:', err?.message);
     const fallback = createEmptyExtractedAnswers(preferredLanguage);
+    fallback.callback_requested = deterministicCallback.callback_requested;
+    fallback.callback_time_text = deterministicCallback.callback_time_text;
+    fallback.callback_suggested_iso = deterministicCallback.callback_suggested_iso;
+    fallback.callback_suggested_ms = deterministicCallback.callback_suggested_ms;
     fallback.screening_summary = `Screening transcript recorded (${candidateTurns.length} candidate responses). Automatic extraction unavailable; review transcript directly.`;
     return {
       extractedAnswers: fallback,

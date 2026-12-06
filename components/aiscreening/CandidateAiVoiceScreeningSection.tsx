@@ -29,6 +29,7 @@ import {
   listCandidateAiScreenings,
   previewAiVoiceScreening,
   recordDocumentedAiConsent,
+  rescheduleAiScreeningCall,
   ScreeningPreviewResponse,
   startAiVoiceScreeningCall,
   syncAiScreening,
@@ -37,6 +38,7 @@ import { useMessageBox } from '../MessageBox';
 import RescheduleScreeningDialog, {
   CallTimingSelector,
   canRescheduleScreeningCall,
+  cleanFailureReasonLabel,
   formatScheduledCallDateTime,
   formatShortCallAge,
   getCallStatusBadgeInfo,
@@ -125,6 +127,7 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
   const [savingConsent, setSavingConsent] = useState<boolean>(false);
   const [rescheduleTarget, setRescheduleTarget] = useState<AiScreeningRecord | null>(null);
   const [syncingAttemptId, setSyncingAttemptId] = useState<string>('');
+  const [recallingAttemptId, setRecallingAttemptId] = useState<string>('');
   const [startCallMode, setStartCallMode] = useState<'call_now' | 'schedule'>('call_now');
   const [startScheduledLocal, setStartScheduledLocal] = useState<string>(() =>
     toLocalDateTimeInputValue(Date.now() + 30 * 60 * 1000)
@@ -612,6 +615,10 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
             {screenings.slice(0, 4).map((item) => {
               const st = getCallStatusBadgeInfo(item.call_status);
               const ageLabel = formatShortCallAge(item.updated_at_ms || item.created_at_ms);
+              const cleanReason = cleanFailureReasonLabel(item.failure_reason);
+              const hasFutureSuggested =
+                Boolean(item.callback_suggested_ms) &&
+                Number(item.callback_suggested_ms) > Date.now() + 60_000;
               return (
                 <div
                   key={item.id}
@@ -632,12 +639,27 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                         ? ` • Scheduled: ${formatScheduledCallDateTime(item.scheduled_for || item.scheduled_for_ms)}`
                         : ''}
                     </span>
-                    {item.failure_reason && (
+                    {(item.callback_requested || item.callback_time_text || item.callback_suggested_ms) &&
+                      item.call_status !== 'scheduled' && (
+                        <span
+                          title={item.callback_time_text ? `Candidate said: "${item.callback_time_text}"` : undefined}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-violet-500/10 text-violet-800 dark:text-violet-200 border border-violet-500/25 truncate max-w-[260px]"
+                        >
+                          <Clock size={10} className="shrink-0" />
+                          <span>
+                            Suggested:{' '}
+                            {item.callback_suggested_ms
+                              ? formatScheduledCallDateTime(item.callback_suggested_ms)
+                              : item.callback_time_text || 'Callback requested'}
+                          </span>
+                        </span>
+                      )}
+                    {cleanReason && (
                       <span
-                        title={item.failure_reason}
+                        title={cleanReason}
                         className="text-[10px] text-amber-700 dark:text-amber-300 truncate max-w-[200px]"
                       >
-                        ({item.failure_reason})
+                        ({cleanReason})
                       </span>
                     )}
                     {item.call_status !== 'scheduled' && item.rescheduled_to_id && (
@@ -667,6 +689,49 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                         <span>{syncingAttemptId === item.id ? 'Syncing' : 'Sync'}</span>
                       </button>
                     )}
+                    {hasFutureSuggested &&
+                      item.call_status !== 'scheduled' &&
+                      !item.rescheduled_to_id && (
+                        <button
+                          type="button"
+                          disabled={recallingAttemptId === item.id}
+                          onClick={async () => {
+                            const targetMs = Number(item.callback_suggested_ms);
+                            if (!targetMs || recallingAttemptId) return;
+                            setRecallingAttemptId(item.id);
+                            try {
+                              const res = await rescheduleAiScreeningCall(item.id, {
+                                mode: 'schedule',
+                                scheduledAtIso: new Date(targetMs).toISOString(),
+                                note: item.callback_time_text
+                                  ? `Candidate suggested: ${item.callback_time_text}`
+                                  : '',
+                                notifyWhatsApp: true,
+                                phone: candidate.phone,
+                              });
+                              messageBox.showSuccess(
+                                `Scheduled recall for ${candidate.name} at ${formatScheduledCallDateTime(targetMs)}.`
+                              );
+                              if (res.whatsappWebUrl && res.deliveryMode !== 'whatsapp_api') {
+                                window.open(res.whatsappWebUrl, '_blank', 'noopener,noreferrer');
+                              }
+                              await loadScreenings(true);
+                            } catch (err: any) {
+                              messageBox.showError(err?.message || 'Unable to schedule callback recall.');
+                            } finally {
+                              setRecallingAttemptId('');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md border border-violet-500/40 bg-violet-500/15 text-violet-900 dark:text-violet-200 hover:bg-violet-500/25 cursor-pointer disabled:opacity-50"
+                        >
+                          {recallingAttemptId === item.id ? (
+                            <Loader2 size={11} className="animate-spin" />
+                          ) : (
+                            <PhoneCall size={11} />
+                          )}
+                          <span>Recall @ {formatScheduledCallDateTime(item.callback_suggested_ms)}</span>
+                        </button>
+                      )}
                     {canRescheduleScreeningCall(item) && (
                       <button
                         type="button"
@@ -674,7 +739,13 @@ export const CandidateAiVoiceScreeningSection: React.FC<CandidateAiVoiceScreenin
                         className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500/20 cursor-pointer"
                       >
                         <CalendarClock size={11} />
-                        <span>{item.call_status === 'scheduled' ? 'Reschedule / Dial' : 'Reschedule'}</span>
+                        <span>
+                          {item.call_status === 'scheduled'
+                            ? 'Reschedule / Dial'
+                            : item.callback_requested || item.callback_suggested_ms
+                              ? 'Recall / Edit'
+                              : 'Reschedule'}
+                        </span>
                       </button>
                     )}
                     {item.scorecard_json &&

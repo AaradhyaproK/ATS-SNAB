@@ -42,6 +42,7 @@ import {
 } from './_lib/screeningPolicy.js';
 import {
   ACTIVE_CALL_STATUSES,
+  cleanFailureReason,
   isActiveCallStatus,
   mapSarvamStatus,
   processCompletedOrUpdatedAttempt,
@@ -176,6 +177,8 @@ function serializeScreeningForClient(docData) {
 
   return {
     ...safeFields,
+    failure_reason: cleanFailureReason(safeFields.failure_reason),
+    callback_suggested_iso: normalizeTs(safeFields.callback_suggested_iso),
     scheduled_for: normalizeTs(safeFields.scheduled_for),
     rescheduled_for: normalizeTs(safeFields.rescheduled_for),
     rescheduled_at: normalizeTs(safeFields.rescheduled_at),
@@ -1040,7 +1043,13 @@ export async function executeRescheduleAction({
     );
   }
 
-  if (sourceData.call_status === 'completed') {
+  const isCallbackOrShortCompleted =
+    sourceData.callback_requested === true ||
+    sourceData.extracted_answers_json?.callback_requested === true ||
+    Boolean(body.allowCompletedRecall) ||
+    Number(sourceData.call_duration || 0) <= 45;
+
+  if (sourceData.call_status === 'completed' && !isCallbackOrShortCompleted) {
     throw new HttpError(
       409,
       'This AI screening call already completed. Start a new screening call instead if another round is needed.',
@@ -2576,10 +2585,11 @@ async function handleUsage(req, res) {
       return (
         ACTIVE_CALL_STATUSES.has(st) ||
         recSt === 'processing' ||
-        (Boolean(row.needs_analytics_verify) && nowMs - (Number(row.created_at_ms) || 0) < 30 * 60_000)
+        (Boolean(row.needs_analytics_verify) && nowMs - (Number(row.created_at_ms) || 0) < 30 * 60_000) ||
+        (st === 'completed' && Array.isArray(row.transcript_json) && row.transcript_json.length > 0 && row.callback_checked !== true)
       );
     })
-    .slice(0, 8);
+    .slice(0, 12);
 
   const syncedById = new Map();
   let hadStatusTransition = false;

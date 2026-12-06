@@ -636,6 +636,7 @@ export async function validateCallEligibility({
         'no_answer',
         'busy',
         'disconnected',
+        'callback_requested',
         'scheduled',
         'cancelled',
       ]);

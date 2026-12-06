@@ -371,6 +371,7 @@ export type AiScreeningCallStatus =
   | 'failed'
   | 'consent_declined'
   | 'disconnected'
+  | 'callback_requested'
   | 'scheduled'
   | 'cancelled';
 
@@ -430,6 +431,10 @@ export interface AiScreeningExtractedAnswers {
   joining_availability: string | null;
   preferred_language: string | null;
   candidate_questions: string[];
+  callback_requested?: boolean;
+  callback_time_text?: string | null;
+  callback_suggested_iso?: string | null;
+  callback_suggested_ms?: number | null;
   screening_summary: string;
   follow_up_required: boolean;
   qa_pairs?: AiScreeningQAPair[];
@@ -515,6 +520,11 @@ export interface AiScreeningRecord {
   call_ended_at?: string | null;
   failure_reason?: string | null;
   needs_analytics_verify?: boolean;
+  callback_requested?: boolean;
+  callback_time_text?: string | null;
+  callback_suggested_iso?: string | null;
+  callback_suggested_ms?: number | null;
+  callback_checked?: boolean;
   transcript_json: AiScreeningTranscriptTurn[];
   extracted_answers_json: AiScreeningExtractedAnswers | null;
   screening_summary: string;

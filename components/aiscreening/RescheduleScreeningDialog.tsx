@@ -25,6 +25,7 @@ export const RESCHEDULABLE_CALL_STATUSES = new Set([
   'disconnected',
   'scheduled',
   'cancelled',
+  'callback_requested',
 ]);
 
 export const ACTIVE_SCREENING_CALL_STATUSES = new Set([
@@ -34,9 +35,36 @@ export const ACTIVE_SCREENING_CALL_STATUSES = new Set([
   'queued',
 ]);
 
+export function cleanFailureReasonLabel(reason?: string | null): string | null {
+  const trimmed = String(reason || '').trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+  if (
+    normalized === 'NO_FAILURE_REASON' ||
+    normalized === 'NONE' ||
+    normalized === 'NULL' ||
+    normalized === 'N_A' ||
+    normalized === 'NA' ||
+    normalized === 'UNKNOWN'
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
 export function canRescheduleScreeningCall(call?: AiScreeningRecord | null): boolean {
   if (!call?.call_status) return false;
-  return RESCHEDULABLE_CALL_STATUSES.has(call.call_status);
+  if (RESCHEDULABLE_CALL_STATUSES.has(call.call_status)) return true;
+  if (
+    call.callback_requested === true ||
+    call.extracted_answers_json?.callback_requested === true
+  ) {
+    return true;
+  }
+  if (call.call_status === 'completed' && Number(call.call_duration || 0) <= 45) {
+    return true;
+  }
+  return false;
 }
 
 export function isPendingScreeningCall(call?: AiScreeningRecord | null): boolean {
@@ -82,6 +110,13 @@ export function getCallStatusBadgeInfo(status?: string): {
         label: 'Connected',
         classes:
           'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/30',
+        isLive: false,
+      };
+    case 'callback_requested':
+      return {
+        label: 'Callback Requested',
+        classes:
+          'bg-violet-50 text-violet-900 border-violet-300 dark:bg-violet-500/15 dark:text-violet-200 dark:border-violet-500/35',
         isLive: false,
       };
     case 'in_progress':
@@ -216,6 +251,7 @@ export interface CallTimingSelectorProps {
   whatsappLabel?: string;
   order?: 'call_now_first' | 'schedule_first';
   autoFocusFirst?: boolean;
+  suggestedCallbackMs?: number | null;
 }
 
 export const CallTimingSelector: React.FC<CallTimingSelectorProps> = ({
@@ -233,6 +269,7 @@ export const CallTimingSelector: React.FC<CallTimingSelectorProps> = ({
   whatsappLabel = 'Send scheduled call reminder to candidate via WhatsApp (auto-falls back to 1-click WhatsApp link if gateway is offline)',
   order = 'call_now_first',
   autoFocusFirst = false,
+  suggestedCallbackMs = null,
 }) => {
   const modeCallNowId = useId();
   const modeScheduleId = useId();
@@ -318,6 +355,25 @@ export const CallTimingSelector: React.FC<CallTimingSelectorProps> = ({
               Quick Slots
             </span>
             <div className="flex flex-wrap gap-1.5">
+              {suggestedCallbackMs && suggestedCallbackMs > Date.now() + 30_000 && (() => {
+                const val = toLocalDateTimeInputValue(suggestedCallbackMs);
+                const active = scheduledLocal === val;
+                const label = `Candidate Suggested · ${formatScheduledCallDateTime(suggestedCallbackMs)}`;
+                return (
+                  <button
+                    key="candidate-suggested"
+                    type="button"
+                    onClick={() => onScheduledLocalChange(val)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-violet-700 text-white border-violet-700 dark:bg-violet-500 dark:border-violet-400'
+                        : 'bg-violet-50 dark:bg-violet-500/15 border-violet-300 dark:border-violet-500/35 text-violet-900 dark:text-violet-200 hover:bg-violet-100 dark:hover:bg-violet-500/25'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })()}
               {presets.map((p) => {
                 const val = toLocalDateTimeInputValue(p.ms);
                 const active = scheduledLocal === val;
@@ -414,17 +470,24 @@ export const RescheduleScreeningDialog: React.FC<RescheduleScreeningDialogProps>
     if (!dialog) return;
 
     if (screening) {
-      const baseMs =
-        screening.call_status === 'scheduled' &&
-        screening.scheduled_for_ms &&
-        screening.scheduled_for_ms > Date.now() + 60_000
+      const hasFutureSuggested =
+        Boolean(screening.callback_suggested_ms) &&
+        Number(screening.callback_suggested_ms) > Date.now() + 60_000;
+      const baseMs = hasFutureSuggested
+        ? Number(screening.callback_suggested_ms)
+        : screening.call_status === 'scheduled' &&
+            screening.scheduled_for_ms &&
+            screening.scheduled_for_ms > Date.now() + 60_000
           ? screening.scheduled_for_ms
           : Date.now() + 30 * 60 * 1000;
       setMode('schedule');
       setScheduledLocal(toLocalDateTimeInputValue(baseMs));
       setLanguage((screening.language as AiScreeningLanguage) || 'Auto');
       setMaxDurationSeconds(Number(screening.max_duration_seconds) || 180);
-      setNote(screening.reschedule_note || '');
+      setNote(
+        screening.reschedule_note ||
+          (screening.callback_time_text ? `Candidate suggested: ${screening.callback_time_text}` : '')
+      );
       setNotifyWhatsApp(true);
       setError('');
       setScheduledResult(null);
@@ -557,7 +620,9 @@ export const RescheduleScreeningDialog: React.FC<RescheduleScreeningDialogProps>
                 <span>
                   {screening.call_status === 'scheduled'
                     ? 'Update Scheduled AI Call'
-                    : 'Reschedule Missed AI Screening Call'}
+                    : screening.callback_requested || screening.call_status === 'callback_requested'
+                      ? 'Recall at Candidate’s Preferred Time'
+                      : 'Reschedule Missed AI Screening Call'}
                 </span>
               </h1>
               <p className="text-xs text-[#575A51] dark:text-gray-300 mt-0.5 truncate">
@@ -629,6 +694,27 @@ export const RescheduleScreeningDialog: React.FC<RescheduleScreeningDialogProps>
           ) : (
             <form onSubmit={handleSubmit} className="flex flex-col overflow-hidden">
               <div className="p-5 overflow-y-auto space-y-4">
+                {(screening.callback_requested ||
+                  screening.callback_time_text ||
+                  screening.callback_suggested_ms) && (
+                  <div className="rounded-xl border border-violet-300 dark:border-violet-500/35 bg-violet-50 dark:bg-violet-500/10 p-3 text-xs space-y-1">
+                    <div className="font-black text-violet-900 dark:text-violet-200 flex items-center gap-1.5">
+                      <Clock size={13} className="shrink-0" />
+                      <span>
+                        Candidate Suggested Callback
+                        {screening.callback_suggested_ms
+                          ? `: ${formatScheduledCallDateTime(screening.callback_suggested_ms)}`
+                          : ''}
+                      </span>
+                    </div>
+                    {screening.callback_time_text && (
+                      <p className="text-violet-800 dark:text-violet-300 leading-relaxed">
+                        From call transcript: “{screening.callback_time_text}”
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 <CallTimingSelector
                   mode={mode}
                   onModeChange={setMode}
@@ -641,6 +727,7 @@ export const RescheduleScreeningDialog: React.FC<RescheduleScreeningDialogProps>
                   scheduleSubtitle="Pick a better time slot & notify candidate"
                   order="schedule_first"
                   autoFocusFirst
+                  suggestedCallbackMs={screening.callback_suggested_ms}
                 />
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -10,6 +10,8 @@ import {
 import { uploadPrivateWavRecording } from './s3PrivateStorage.js';
 import {
   extractStructuredScreeningResult,
+  extractCallbackSuggestionFromTranscript,
+  buildDeterministicGroundedScorecard,
   createEmptyExtractedAnswers,
 } from './questionGenerator.js';
 import {
@@ -30,6 +32,14 @@ export function isActiveCallStatus(status) {
   return ACTIVE_CALL_STATUSES.has(String(status || '').trim().toLowerCase());
 }
 
+export function cleanFailureReason(val) {
+  const s = String(val || '').trim();
+  if (!s || /^(no_?failure_?reason|none|null|n\/a|na|unknown|undefined|-)$/i.test(s)) {
+    return null;
+  }
+  return s;
+}
+
 export function mapSarvamStatus(rawStatus, durationSeconds = 0, finalVars = {}, rawPayload = {}) {
   const s = String(rawStatus || '')
     .trim()
@@ -42,6 +52,13 @@ export function mapSarvamStatus(rawStatus, durationSeconds = 0, finalVars = {}, 
 
   if (consentDeclined) {
     return 'consent_declined';
+  }
+
+  if (
+    ['callback_requested', 'callback', 'reschedule_requested', 'call_later'].includes(s) ||
+    String(finalVars?.call_outcome || '').toLowerCase() === 'callback_requested'
+  ) {
+    return 'callback_requested';
   }
 
   if (['connected', 'completed', 'answered', 'success', 'finished'].includes(s)) {
@@ -125,7 +142,7 @@ export function mapSarvamStatus(rawStatus, durationSeconds = 0, finalVars = {}, 
 }
 
 export function isConnectedCallStatus(status) {
-  return ['completed', 'connected', 'disconnected', 'consent_declined'].includes(
+  return ['completed', 'connected', 'disconnected', 'consent_declined', 'callback_requested'].includes(
     String(status || '').toLowerCase()
   );
 }
@@ -228,6 +245,17 @@ export async function processCompletedOrUpdatedAttempt({
   let structuredSummary = screeningData.structured_summary_json || null;
   let scorecard = screeningData.scorecard_json || null;
 
+  const callReferenceMs =
+    Number(
+      sarvamPayload?.ended_at
+        ? Date.parse(sarvamPayload.ended_at)
+        : sarvamPayload?.end_datetime
+          ? Date.parse(sarvamPayload.end_datetime)
+          : 0
+    ) ||
+    screeningData.created_at_ms ||
+    Date.now();
+
   if (!connected || transcriptTurns.length > 0 || !extractedAnswers || !scorecard) {
     const extraction = await extractStructuredScreeningResult({
       callStatus,
@@ -236,11 +264,31 @@ export async function processCompletedOrUpdatedAttempt({
       questions: screeningData.questions_json || [],
       candidateContext: screeningData.sanitized_context_json || {},
       preferredLanguage: detectedLanguage || screeningData.language,
+      callReferenceMs,
     });
     extractedAnswers = extraction.extractedAnswers;
     screeningSummary = extraction.screeningSummary;
     structuredSummary = extraction.structuredSummary;
     scorecard = extraction.scorecard || null;
+  }
+
+  // If the candidate picked up only to request a callback before completing the screening,
+  // transition status to callback_requested and mark scorecard Not Evaluated instead of 0.0/10.
+  const answeredPairsCount = Array.isArray(extractedAnswers?.qa_pairs)
+    ? extractedAnswers.qa_pairs.filter((p) => p?.answered && p?.candidate_answer).length
+    : 0;
+  if (
+    extractedAnswers?.callback_requested === true &&
+    ['connected', 'completed', 'disconnected'].includes(callStatus) &&
+    answeredPairsCount <= 1
+  ) {
+    callStatus = 'callback_requested';
+    scorecard = buildDeterministicGroundedScorecard({
+      callStatus: 'callback_requested',
+      transcriptTurns,
+      extractedAnswers,
+      candidateContext: screeningData.sanitized_context_json || {},
+    });
   }
 
   // 3. Retrieve and privately store WAV recording ONLY if call was connected and interaction_id exists
@@ -334,14 +382,19 @@ export async function processCompletedOrUpdatedAttempt({
       sarvamPayload?.end_datetime ||
       screeningData.call_ended_at ||
       new Date().toISOString(),
-    failure_reason:
+    failure_reason: cleanFailureReason(
       sarvamPayload?.failure_reason ||
-      sarvamPayload?.disconnect_reason ||
-      sarvamPayload?.error_message ||
-      sarvamPayload?.reason ||
-      screeningData.failure_reason ||
-      null,
+        sarvamPayload?.disconnect_reason ||
+        sarvamPayload?.error_message ||
+        sarvamPayload?.reason ||
+        screeningData.failure_reason
+    ),
     needs_analytics_verify: Boolean(sarvamPayload?.needs_analytics_verify),
+    callback_requested: Boolean(extractedAnswers?.callback_requested),
+    callback_time_text: extractedAnswers?.callback_time_text || null,
+    callback_suggested_iso: extractedAnswers?.callback_suggested_iso || null,
+    callback_suggested_ms: extractedAnswers?.callback_suggested_ms || null,
+    callback_checked: true,
     detected_language: detectedLanguage,
     transcript_json: transcriptTurns,
     final_agent_variables: finalVars,
@@ -431,8 +484,67 @@ export async function syncScreeningWithSarvamIfNeeded(
     data.transcript_json.length > 0 &&
     !data.scorecard_json;
 
-  if (!needsCallSync && !needsRecordingRetry && !needsScorecardBackfill) {
+  const needsCallbackBackfill =
+    isConnectedCallStatus(status) &&
+    status !== 'callback_requested' &&
+    Array.isArray(data.transcript_json) &&
+    data.transcript_json.length > 0 &&
+    data.callback_checked !== true;
+
+  if (!needsCallSync && !needsRecordingRetry && !needsScorecardBackfill && !needsCallbackBackfill) {
     return { id: screeningDoc.id, ...data };
+  }
+
+  // Case A-0: Opportunistically extract candidate callback suggestion from existing transcripts
+  if (needsCallbackBackfill && !needsCallSync && !needsRecordingRetry && !needsScorecardBackfill) {
+    const cb = extractCallbackSuggestionFromTranscript(
+      data.transcript_json,
+      data.final_agent_variables || {},
+      Number(data.ended_at ? Date.parse(data.ended_at) : 0) ||
+        Number(data.call_ended_at ? Date.parse(data.call_ended_at) : 0) ||
+        data.created_at_ms ||
+        nowMs
+    );
+    const existingAnswered = Array.isArray(data.extracted_answers_json?.qa_pairs)
+      ? data.extracted_answers_json.qa_pairs.filter((p) => p?.answered && p?.candidate_answer).length
+      : 0;
+    const convertToCallbackStatus =
+      cb.callback_requested && (Number(data.call_duration || 0) <= 60 || existingAnswered <= 1);
+    const updatedAnswers = {
+      ...(data.extracted_answers_json || createEmptyExtractedAnswers(data.language)),
+      callback_requested: cb.callback_requested,
+      callback_time_text: cb.callback_time_text,
+      callback_suggested_iso: cb.callback_suggested_iso,
+      callback_suggested_ms: cb.callback_suggested_ms,
+    };
+    const patch = {
+      callback_checked: true,
+      callback_requested: cb.callback_requested,
+      callback_time_text: cb.callback_time_text,
+      callback_suggested_iso: cb.callback_suggested_iso,
+      callback_suggested_ms: cb.callback_suggested_ms,
+      extracted_answers_json: updatedAnswers,
+      failure_reason: cleanFailureReason(data.failure_reason),
+      ...(convertToCallbackStatus
+        ? {
+            call_status: 'callback_requested',
+            scorecard_json: buildDeterministicGroundedScorecard({
+              callStatus: 'callback_requested',
+              transcriptTurns: data.transcript_json,
+              extractedAnswers: updatedAnswers,
+              candidateContext: data.sanitized_context_json || {},
+            }),
+          }
+        : {}),
+      updated_at: getServerTimestamp(),
+      updated_at_ms: nowMs,
+    };
+    await screeningDoc.ref.set(patch, { merge: true }).catch(() => {});
+    return {
+      id: screeningDoc.id,
+      ...data,
+      ...patch,
+    };
   }
 
   // Case A: We already have interaction_id and only need recording retry or scorecard backfill

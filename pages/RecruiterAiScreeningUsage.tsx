@@ -61,6 +61,7 @@ import { useMessageBox } from '../components/MessageBox';
 import RescheduleScreeningDialog, {
   CallTimingSelector,
   canRescheduleScreeningCall,
+  cleanFailureReasonLabel,
   formatScheduledCallDateTime,
   formatShortCallAge,
   getCallStatusBadgeInfo,
@@ -522,6 +523,39 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
       messageBox.showError(err?.message || 'Failed to sync call status.');
     } finally {
       setSyncingRowId('');
+    }
+  };
+
+  const handleQuickRecallAtSuggested = async (
+    e: React.MouseEvent,
+    call: AiScreeningRecord
+  ) => {
+    e.stopPropagation();
+    const targetMs = call.callback_suggested_ms;
+    if (!targetMs || targetMs <= Date.now() + 60_000 || dialingRowId) {
+      setRescheduleTarget(call);
+      return;
+    }
+    setDialingRowId(call.id);
+    try {
+      const res = await rescheduleAiScreeningCall(call.id, {
+        mode: 'schedule',
+        scheduledAtIso: new Date(targetMs).toISOString(),
+        note: call.callback_time_text ? `Candidate suggested: ${call.callback_time_text}` : '',
+        notifyWhatsApp: true,
+        phone: call.candidate_phone,
+      });
+      messageBox.showSuccess(
+        `Scheduled recall for ${call.candidate_name} at ${formatScheduledCallDateTime(targetMs)}.`
+      );
+      if (res.whatsappWebUrl && res.deliveryMode !== 'whatsapp_api') {
+        window.open(res.whatsappWebUrl, '_blank', 'noopener,noreferrer');
+      }
+      await loadUsage();
+    } catch (err: any) {
+      messageBox.showError(err?.message || 'Unable to schedule callback recall.');
+    } finally {
+      setDialingRowId('');
     }
   };
 
@@ -1399,6 +1433,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                     <option value="in_progress">In Progress</option>
                     <option value="no_answer">No Answer</option>
                     <option value="busy">Busy</option>
+                    <option value="callback_requested">Callback Requested</option>
                     <option value="scheduled">Scheduled Retry</option>
                     <option value="cancelled">Cancelled</option>
                     <option value="failed">Failed</option>
@@ -1636,6 +1671,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                 const ageLabel = formatShortCallAge(
                                   call.updated_at_ms || call.call_ended_at || call.created_at_ms
                                 );
+                                const cleanReason = cleanFailureReasonLabel(call.failure_reason);
                                 return (
                                   <div className="space-y-1">
                                     <span
@@ -1646,6 +1682,17 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                       )}
                                       <span>{badge.label}</span>
                                     </span>
+                                    {(call.callback_requested || call.callback_time_text) &&
+                                      call.call_status !== 'scheduled' && (
+                                        <div
+                                          title={call.callback_time_text || ''}
+                                          className="text-[10px] font-bold text-violet-900 bg-violet-50 border border-violet-200 rounded px-1.5 py-0.5 max-w-[195px] truncate"
+                                        >
+                                          {call.callback_suggested_ms
+                                            ? `Suggested: ${formatScheduledCallDateTime(call.callback_suggested_ms)}`
+                                            : `Callback: ${call.callback_time_text}`}
+                                        </div>
+                                      )}
                                     {call.call_status === 'scheduled' && (call.scheduled_for || call.scheduled_for_ms) ? (
                                       <div className="text-[10px] font-mono text-amber-800">
                                         {formatScheduledCallDateTime(call.scheduled_for || call.scheduled_for_ms)}
@@ -1653,12 +1700,12 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                           <span className="ml-1 font-bold text-rose-700">(Due)</span>
                                         )}
                                       </div>
-                                    ) : call.failure_reason ? (
+                                    ) : cleanReason ? (
                                       <div
-                                        title={call.failure_reason}
+                                        title={cleanReason}
                                         className="text-[10px] text-[#575A51] max-w-[175px] truncate"
                                       >
-                                        {call.failure_reason}
+                                        {cleanReason}
                                       </div>
                                     ) : ageLabel ? (
                                       <div className="text-[10px] font-mono text-[#73766C]">{ageLabel}</div>
@@ -1795,19 +1842,37 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                                   </>
                                 ) : (
                                   canRescheduleScreeningCall(call) && (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setRescheduleTarget(call);
-                                      }}
-                                      title="Reschedule or redial missed call"
-                                      aria-label={`Reschedule AI call for ${call.candidate_name}`}
-                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-400/70 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer"
-                                    >
-                                      <CalendarClock size={10} />
-                                      <span>Reschedule</span>
-                                    </button>
+                                    <>
+                                      {call.callback_suggested_ms &&
+                                        call.callback_suggested_ms > Date.now() + 60_000 &&
+                                        !call.rescheduled_to_id && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => handleQuickRecallAtSuggested(e, call)}
+                                            disabled={dialingRowId === call.id}
+                                            title={`Recall at candidate suggested time: ${call.callback_time_text || ''}`}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-violet-400 bg-violet-100 hover:bg-violet-200 text-violet-950 text-[10px] font-black cursor-pointer disabled:opacity-50"
+                                          >
+                                            <Clock size={10} />
+                                            <span>
+                                              Recall ({formatScheduledCallDateTime(call.callback_suggested_ms)})
+                                            </span>
+                                          </button>
+                                        )}
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setRescheduleTarget(call);
+                                        }}
+                                        title="Reschedule or recall candidate"
+                                        aria-label={`Reschedule AI call for ${call.candidate_name}`}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-amber-400/70 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold cursor-pointer"
+                                      >
+                                        <CalendarClock size={10} />
+                                        <span>{call.callback_requested ? 'Recall / Edit' : 'Reschedule'}</span>
+                                      </button>
+                                    </>
                                   )
                                 )}
                                 <button

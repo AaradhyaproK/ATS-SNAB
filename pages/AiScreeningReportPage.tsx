@@ -56,8 +56,10 @@ import DayNightToggle from '../components/DayNightToggle';
 import HireXLogo from '../components/HireXLogo';
 import RescheduleScreeningDialog, {
   canRescheduleScreeningCall,
+  cleanFailureReasonLabel,
   formatScheduledCallDateTime,
 } from '../components/aiscreening/RescheduleScreeningDialog';
+import { rescheduleAiScreeningCall } from '../services/aiScreeningService';
 import { useTheme } from '../context/ThemeContext';
 import { useMessageBox } from '../components/MessageBox';
 
@@ -184,6 +186,12 @@ function getCallStatusPresentation(status: AiScreeningRecord['call_status']) {
         label: 'Scheduled Retry',
         classes: 'bg-sky-100 text-sky-900 border-sky-300 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/30',
         icon: <CalendarClock size={13} />,
+      };
+    case 'callback_requested':
+      return {
+        label: 'Callback Requested',
+        classes: 'bg-violet-100 text-violet-900 border-violet-300 dark:bg-violet-500/15 dark:text-violet-300 dark:border-violet-500/30',
+        icon: <Clock size={13} />,
       };
     case 'cancelled':
       return {
@@ -1006,7 +1014,7 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
 
           {!isSharedView && canRescheduleScreeningCall(screening) && (
             <div className="relative z-10 rounded-2xl border border-amber-300 dark:border-amber-500/30 bg-amber-50/90 dark:bg-amber-500/10 p-4 flex flex-wrap items-center justify-between gap-3 print:hidden">
-              <div className="space-y-0.5 text-xs">
+              <div className="space-y-1 text-xs">
                 <div className="font-black text-[#111215] dark:text-amber-200 flex items-center gap-1.5">
                   <CalendarClock size={15} className="text-amber-700 dark:text-amber-300" />
                   <span>
@@ -1014,24 +1022,83 @@ const AiScreeningReportPage: React.FC<AiScreeningReportPageProps> = ({ sharedMod
                       ? `Scheduled Retry for ${formatScheduledCallDateTime(
                           screening.scheduled_for || screening.scheduled_for_ms
                         )}`
-                      : `Call ended as "${statusMeta.label}" — Reschedule for Later or Dial Right Now`}
+                      : screening.callback_requested || screening.callback_time_text
+                        ? `Candidate Suggested Callback${
+                            screening.callback_suggested_ms
+                              ? ` for ${formatScheduledCallDateTime(screening.callback_suggested_ms)}`
+                              : ''
+                          }`
+                        : `Call ended as "${statusMeta.label}" — Reschedule for Later or Dial Right Now`}
                   </span>
                 </div>
+                {screening.callback_time_text && (
+                  <p className="text-violet-900 dark:text-violet-200 font-semibold">
+                    Candidate said: “{screening.callback_time_text}”
+                  </p>
+                )}
                 <p className="text-[#575A51] dark:text-amber-100/80">
-                  {screening.failure_reason
-                    ? `${screening.failure_reason} · `
+                  {cleanFailureReasonLabel(screening.failure_reason)
+                    ? `${cleanFailureReasonLabel(screening.failure_reason)} · `
                     : ''}
-                  Unanswered calls bypass the 15-minute cooldown so you can immediately schedule a callback slot or redial the candidate.
+                  You can schedule a recall at their preferred time or dial immediately without cooldown.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setRescheduleOpen(true)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 cursor-pointer shrink-0"
-              >
-                <CalendarClock size={13} />
-                <span>{screening.call_status === 'scheduled' ? 'Dial Now / Change Time' : 'Reschedule Call'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {screening.callback_suggested_ms &&
+                  screening.callback_suggested_ms > Date.now() + 60_000 &&
+                  !screening.rescheduled_to_id && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const targetMs = screening.callback_suggested_ms!;
+                          const res = await rescheduleAiScreeningCall(screening.id, {
+                            mode: 'schedule',
+                            scheduledAtIso: new Date(targetMs).toISOString(),
+                            note: screening.callback_time_text
+                              ? `Candidate suggested: ${screening.callback_time_text}`
+                              : '',
+                            notifyWhatsApp: true,
+                            phone: screening.candidate_phone,
+                          });
+                          messageBox.showSuccess(
+                            `Recall scheduled for ${formatScheduledCallDateTime(targetMs)}.`
+                          );
+                          setScreening((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  rescheduled_to_id: res.screening.id,
+                                  rescheduled_for: res.screening.scheduled_for || null,
+                                  rescheduled_for_ms: res.screening.scheduled_for_ms || null,
+                                }
+                              : prev
+                          );
+                        } catch (err: any) {
+                          messageBox.showError(err?.message || 'Unable to schedule recall.');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-black cursor-pointer"
+                    >
+                      <Clock size={13} />
+                      <span>Recall @ {formatScheduledCallDateTime(screening.callback_suggested_ms)}</span>
+                    </button>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setRescheduleOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D4F82C] border border-[#111215] text-[#111215] text-xs font-black hover:brightness-95 cursor-pointer"
+                >
+                  <CalendarClock size={13} />
+                  <span>
+                    {screening.call_status === 'scheduled'
+                      ? 'Dial Now / Change Time'
+                      : screening.callback_requested
+                        ? 'Recall / Pick Time'
+                        : 'Reschedule Call'}
+                  </span>
+                </button>
+              </div>
             </div>
           )}
 

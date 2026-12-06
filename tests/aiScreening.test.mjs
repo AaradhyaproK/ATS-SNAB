@@ -17,6 +17,8 @@ import {
   extractStructuredScreeningResult,
   buildDeterministicGroundedScorecard,
   normalizeScorecard,
+  parseCallbackTimeExpressionIst,
+  extractCallbackSuggestionFromTranscript,
 } from '../api/_lib/questionGenerator.js';
 import {
   computeEstimatedCostInr,
@@ -27,6 +29,7 @@ import {
   validateCallEligibility,
 } from '../api/_lib/screeningPolicy.js';
 import {
+  cleanFailureReason,
   mapSarvamStatus,
   isConnectedCallStatus,
   processCompletedOrUpdatedAttempt,
@@ -1590,4 +1593,272 @@ test('Scenario 26: Fresh scheduled call from Start Call creates attempt #1 sched
   assert.equal(res.screening.rescheduled_from_id, null);
   assert.equal(res.screening.scheduled_for, scheduledIso);
   assert.ok(res.whatsappMessage.includes('has scheduled your short AI phone screening call'));
+});
+
+test('Scenario 27: Callback suggestion extraction resolves English, Hindi, and Marathi times in IST', async () => {
+  const IST_OFFSET_MS = 330 * 60_000;
+  // Use a future-safe IST anchor at 10:00 AM IST on a fixed date for deterministic time parsing
+  const refMs = Date.parse('2030-05-10T04:30:00.000Z'); // 2030-05-10 10:00 AM IST
+  const istParts = (ms) => {
+    const d = new Date(ms + IST_OFFSET_MS);
+    return {
+      date: d.toISOString().slice(0, 10),
+      hour: d.getUTCHours(),
+      minute: d.getUTCMinutes(),
+    };
+  };
+
+  // 1. English transcript ("call me tomorrow at 11:30 am")
+  const enExtracted = extractCallbackSuggestionFromTranscript(
+    [
+      { speaker: 'ai', original_text: 'Hi Aaradhya, is now a good time for a 3-minute screening?' },
+      { speaker: 'candidate', original_text: 'I am driving right now, please call me tomorrow at 11:30 am.' },
+    ],
+    {},
+    refMs
+  );
+  assert.equal(enExtracted.callback_requested, true);
+  assert.ok(enExtracted.callback_suggested_ms > refMs);
+  assert.deepEqual(istParts(enExtracted.callback_suggested_ms), {
+    date: '2030-05-11',
+    hour: 11,
+    minute: 30,
+  });
+
+  // 2. Hindi Devanagari transcript ("मैं मीटिंग में हूँ, आज शाम 5 बजे कॉल करें")
+  const hiExtracted = extractCallbackSuggestionFromTranscript(
+    [
+      { speaker: 'ai', original_text: 'नमस्ते, क्या अभी बात करने का सही समय है?' },
+      { speaker: 'candidate', original_text: 'मैं मीटिंग में हूँ, आज शाम 5 बजे कॉल करें।' },
+    ],
+    {},
+    refMs
+  );
+  assert.equal(hiExtracted.callback_requested, true);
+  assert.deepEqual(istParts(hiExtracted.callback_suggested_ms), {
+    date: '2030-05-10',
+    hour: 17,
+    minute: 0,
+  });
+
+  // 3. Hinglish relative offset ("baad me 2 ghante baad call karo") & Devanagari relative ("2 घंटे बाद")
+  const hinglish = parseCallbackTimeExpressionIst('baad me 2 ghante baad call karo', refMs);
+  assert.equal(hinglish.ms, refMs + 2 * 3600_000);
+  const hiRel = parseCallbackTimeExpressionIst('2 घंटे बाद कॉल करें', refMs);
+  assert.equal(hiRel.ms, refMs + 2 * 3600_000);
+
+  // 4. Marathi Devanagari numerals ("उद्या सकाळी १० वाजता कॉल करा")
+  const mrExtracted = extractCallbackSuggestionFromTranscript(
+    [
+      { speaker: 'ai', original_text: 'नमस्कार, आपण आता बोलू शकतो का?' },
+      { speaker: 'candidate', original_text: 'मी आता कामात आहे, उद्या सकाळी १० वाजता कॉल करा.' },
+    ],
+    {},
+    refMs
+  );
+  assert.equal(mrExtracted.callback_requested, true);
+  assert.deepEqual(istParts(mrExtracted.callback_suggested_ms), {
+    date: '2030-05-11',
+    hour: 10,
+    minute: 0,
+  });
+});
+
+test('Scenario 28: Short callback calls transition to callback_requested, scrub NO_FAILURE_REASON, backfill legacy docs, and allow recall', async () => {
+  const futureBaseMs = Date.now() + 2 * 3600_000;
+  const db = createInMemoryDb({
+    resumeDumpCandidates: {
+      cand_cb_1: {
+        id: 'cand_cb_1',
+        name: 'Aaradhya',
+        email: 'aaradhya@example.com',
+        phone: '+919511779317',
+        skills: ['Quality Control', 'ISO 9001'],
+        totalExperienceYears: 4,
+        aiCallConsentStatus: 'granted',
+        recruiterUID: 'rec_1',
+        teamId: 'team_1',
+      },
+      cand_done_1: {
+        id: 'cand_done_1',
+        name: 'Brijesh Shah',
+        email: 'brijesh@example.com',
+        phone: '+919373339823',
+        skills: ['Quality Control', 'ISO 9001'],
+        totalExperienceYears: 5,
+        aiCallConsentStatus: 'granted',
+        recruiterUID: 'rec_1',
+        teamId: 'team_1',
+      },
+    },
+    jobs: {
+      job_qc: {
+        id: 'job_qc',
+        title: 'Quality Control Engineer',
+        companyName: 'InterviewXpert',
+        skills: ['Quality Control', 'ISO 9001'],
+        recruiterUID: 'rec_1',
+        teamId: 'team_1',
+      },
+    },
+    ai_screenings: {
+      scr_cb_1: {
+        id: 'scr_cb_1',
+        candidate_id: 'cand_cb_1',
+        candidate_email: 'aaradhya@example.com',
+        candidate_name: 'Aaradhya',
+        candidate_phone: '+919511779317',
+        job_id: 'job_qc',
+        job_title: 'Quality Control Engineer',
+        company_name: 'InterviewXpert',
+        language: 'Auto',
+        max_duration_seconds: 180,
+        call_status: 'in_progress',
+        attempt_id: 'att_cb_1',
+        recruiter_id: 'rec_1',
+        recruiter_uid: 'rec_1',
+        team_id: 'team_1',
+        questions_json: [
+          { id: 'q_1', category: 'job_specific', question: 'Explain your QC inspection workflow.' },
+        ],
+        created_at_ms: Date.now() - 60_000,
+      },
+      // Legacy already-saved completed 24s call with NO_FAILURE_REASON and 0.0/10
+      scr_legacy_24s: {
+        id: 'scr_legacy_24s',
+        candidate_id: 'cand_cb_1',
+        candidate_email: 'aaradhya@example.com',
+        candidate_name: 'Aaradhya',
+        candidate_phone: '+919511779317',
+        job_id: 'job_qc',
+        job_title: 'Quality Control Engineer',
+        company_name: 'InterviewXpert',
+        language: 'Auto',
+        call_status: 'completed',
+        call_duration: 24,
+        failure_reason: 'NO_FAILURE_REASON',
+        recording_status: 'available',
+        transcript_json: [
+          { speaker: 'ai', original_text: 'Hello Aaradhya, is now a good time for the screening call?' },
+          { speaker: 'candidate', original_text: 'Busy right now, please call me tomorrow at 5 pm.' },
+        ],
+        extracted_answers_json: {
+          candidate_name: 'Aaradhya',
+          qa_pairs: [],
+        },
+        scorecard_json: {
+          overall_score: 0,
+          score_band: 'Weak Match',
+          dimensions: [],
+        },
+        recruiter_id: 'rec_1',
+        recruiter_uid: 'rec_1',
+        team_id: 'team_1',
+        created_at_ms: Date.now() - 120_000,
+      },
+      // Full completed non-callback interview must remain blocked from reschedule
+      scr_full_done: {
+        id: 'scr_full_done',
+        candidate_id: 'cand_done_1',
+        candidate_email: 'brijesh@example.com',
+        candidate_name: 'Brijesh Shah',
+        candidate_phone: '+919373339823',
+        job_id: 'job_qc',
+        job_title: 'Quality Control Engineer',
+        company_name: 'InterviewXpert',
+        language: 'English',
+        call_status: 'completed',
+        call_duration: 180,
+        failure_reason: 'NO_FAILURE_REASON',
+        extracted_answers_json: {
+          callback_requested: false,
+          qa_pairs: [
+            { question: 'Q1', candidate_answer: 'Ans 1', answered: true },
+            { question: 'Q2', candidate_answer: 'Ans 2', answered: true },
+          ],
+        },
+        recruiter_id: 'rec_1',
+        recruiter_uid: 'rec_1',
+        team_id: 'team_1',
+        created_at_ms: Date.now() - 180_000,
+      },
+    },
+  });
+
+  // Clean helper strips Sarvam placeholder
+  assert.equal(cleanFailureReason('NO_FAILURE_REASON'), null);
+  assert.equal(cleanFailureReason('user_busy'), 'user_busy');
+
+  // 1. Live webhook/attempt completion transitions callback-only call to callback_requested
+  const snap1 = await db.collection('ai_screenings').doc('scr_cb_1').get();
+  const updated1 = await processCompletedOrUpdatedAttempt({
+    db,
+    screeningDocRef: snap1.ref,
+    screeningData: snap1.data(),
+    sarvamPayload: {
+      attempt_id: 'att_cb_1',
+      status: 'completed',
+      duration: 24,
+      failure_reason: 'NO_FAILURE_REASON',
+      transcript: [
+        { role: 'agent', text: 'Hi Aaradhya, can we talk for 3 minutes?' },
+        { role: 'user', text: 'Call me tomorrow at 4 pm please.' },
+      ],
+    },
+    allowShortRecordingWait: false,
+  });
+
+  assert.equal(updated1.call_status, 'callback_requested');
+  assert.equal(isConnectedCallStatus(updated1.call_status), true);
+  assert.equal(updated1.failure_reason, null);
+  assert.equal(updated1.callback_requested, true);
+  assert.ok(updated1.callback_suggested_iso);
+  assert.ok(updated1.callback_suggested_ms > Date.now());
+  assert.equal(updated1.scorecard_json.score_band, 'Not Evaluated');
+
+  // 2. Zero-API backfill on legacy 24s completed call
+  const snapLegacy = await db.collection('ai_screenings').doc('scr_legacy_24s').get();
+  const backfilled = await syncScreeningWithSarvamIfNeeded(db, snapLegacy, false);
+  assert.equal(backfilled.call_status, 'callback_requested');
+  assert.equal(backfilled.failure_reason, null);
+  assert.equal(backfilled.callback_requested, true);
+  assert.equal(backfilled.callback_checked, true);
+  assert.ok(backfilled.callback_suggested_ms);
+  assert.equal(backfilled.scorecard_json.score_band, 'Not Evaluated');
+
+  // 3. Recruiter can schedule recall on callback_requested doc using suggested time
+  const actor = {
+    uid: 'rec_1',
+    name: 'Neha HR',
+    email: 'neha@example.com',
+    role: 'recruiter',
+    teamId: 'team_1',
+  };
+  const recallRes = await executeRescheduleAction({
+    db,
+    actor,
+    screeningId: 'scr_cb_1',
+    body: {
+      mode: 'schedule',
+      scheduledAtIso: new Date(futureBaseMs).toISOString(),
+      note: 'Candidate suggested: tomorrow at 4 pm',
+    },
+  });
+  assert.equal(recallRes.success, true);
+  assert.equal(recallRes.screening.call_status, 'scheduled');
+  assert.equal(recallRes.screening.rescheduled_from_id, 'scr_cb_1');
+
+  // 4. Full completed non-callback interview cannot be rescheduled without explicit allowCompletedRecall
+  await assert.rejects(
+    executeRescheduleAction({
+      db,
+      actor,
+      screeningId: 'scr_full_done',
+      body: {
+        mode: 'schedule',
+        scheduledAtIso: new Date(futureBaseMs).toISOString(),
+      },
+    }),
+    (err) => err.code === 'CALL_ALREADY_COMPLETED'
+  );
 });
