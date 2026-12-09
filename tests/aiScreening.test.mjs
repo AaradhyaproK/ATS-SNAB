@@ -2336,3 +2336,338 @@ test('Scenario 32: Inbound Analytics ingestion saves full new-caller intake fiel
     }
   }
 });
+
+
+test('Scenario 33: Callback auto-schedules follow-up call, cron executes due slot + sweeps analysis, and inbound caller supersedes pending slot', async () => {
+  const prevEnv = {
+    SARVAM_API_KEY: process.env.SARVAM_API_KEY,
+    SARVAM_ORG_ID: process.env.SARVAM_ORG_ID,
+    SARVAM_WORKSPACE_ID: process.env.SARVAM_WORKSPACE_ID,
+    SARVAM_APP_ID: process.env.SARVAM_APP_ID,
+    SARVAM_APP_VERSION: process.env.SARVAM_APP_VERSION,
+    SARVAM_CONNECTION_ID: process.env.SARVAM_CONNECTION_ID,
+    SARVAM_AGENT_PHONE: process.env.SARVAM_AGENT_PHONE,
+    CRON_SECRET: process.env.CRON_SECRET,
+  };
+  const prevFetch = global.fetch;
+
+  process.env.SARVAM_API_KEY = 'test-key';
+  process.env.SARVAM_ORG_ID = 'org-1';
+  process.env.SARVAM_WORKSPACE_ID = 'ws-1';
+  process.env.SARVAM_APP_ID = 'app-1';
+  process.env.SARVAM_APP_VERSION = '1';
+  process.env.SARVAM_CONNECTION_ID = 'conn-1';
+  process.env.SARVAM_AGENT_PHONE = '+918064265512';
+  process.env.CRON_SECRET = 'cron-secret-xyz';
+
+  const dialedPhones = [];
+  global.fetch = async (url, opts) => {
+    const u = String(url);
+    if (u.includes('/outbounds')) {
+      const payload = JSON.parse(opts.body || '{}');
+      dialedPhones.push(payload?.user_config?.user_phone_number);
+      return new Response(JSON.stringify({ attempt_id: `att_auto_${dialedPhones.length}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('/attempts')) {
+      return new Response(JSON.stringify({ items: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (u.includes('/transcripts/')) {
+      return new Response(
+        JSON.stringify({
+          messages: [
+            { role: 'assistant', content: 'Hi Aaradhya, shall we proceed with your Frontend Engineer screening?', language_name: 'English' },
+            { role: 'user', content: 'Yes, I have 3 years of React and TypeScript experience at SNAB Innovations in Nashik, 30 days notice, expecting 12 LPA.', language_name: 'English' },
+            { role: 'assistant', content: 'Great, tell me about a key React optimization you built.', language_name: 'English' },
+            { role: 'user', content: 'I migrated our PDF tool to WebAssembly workers which cut render latency by half.', language_name: 'English' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (u.includes('/recordings/')) {
+      return new Response('Not Found', { status: 404 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  try {
+    const db = createInMemoryDb({
+      resumeDumpCandidates: {
+        cand_auto_1: {
+          id: 'cand_auto_1',
+          name: 'Aaradhya Pathak',
+          email: 'aaradhya@example.com',
+          phone: '+919511779317',
+          jobId: 'job_fe',
+          teamId: 'team_1',
+          recruiterUID: 'rec_1',
+          aiCallConsentStatus: 'granted',
+          skills: ['React', 'TypeScript'],
+          experienceYears: 3,
+        },
+        cand_cron_due: {
+          id: 'cand_cron_due',
+          name: 'Neha Joshi',
+          email: 'neha@example.com',
+          phone: '+919822334455',
+          jobId: 'job_fe',
+          teamId: 'team_1',
+          recruiterUID: 'rec_1',
+          aiCallConsentStatus: 'granted',
+          skills: ['React', 'Next.js'],
+          experienceYears: 4,
+        },
+      },
+      jobs: {
+        job_fe: {
+          id: 'job_fe',
+          title: 'Frontend Engineer',
+          companyName: 'InterviewXpert',
+          requiredSkills: ['React', 'TypeScript'],
+          recruiterUID: 'rec_1',
+          teamId: 'team_1',
+        },
+      },
+      ai_screenings: {
+        scr_init_cb: {
+          id: 'scr_init_cb',
+          call_direction: 'outbound',
+          candidate_id: 'cand_auto_1',
+          candidate_email: 'aaradhya@example.com',
+          candidate_name: 'Aaradhya',
+          candidate_phone: '+919511779317',
+          job_id: 'job_fe',
+          job_title: 'Frontend Engineer',
+          company_name: 'InterviewXpert',
+          language: 'Marathi',
+          max_duration_seconds: 180,
+          call_status: 'in_progress',
+          attempt_number: 1,
+          consent_status: 'granted',
+          recruiter_id: 'rec_1',
+          recruiter_name: 'Recruiter',
+          team_id: 'team_1',
+          questions_json: [
+            { id: 'q_fe_1', category: 'technical', question: 'Describe your React optimization project.' },
+          ],
+          sanitized_context_json: {
+            candidate_name: 'Aaradhya',
+            job_title: 'Frontend Engineer',
+            required_skills: ['React', 'TypeScript'],
+          },
+          created_at_ms: Date.now() - 30_000,
+        },
+        scr_due_slot: {
+          id: 'scr_due_slot',
+          call_direction: 'outbound',
+          candidate_id: 'cand_cron_due',
+          candidate_email: 'neha@example.com',
+          candidate_name: 'Neha',
+          candidate_phone: '+919822334455',
+          job_id: 'job_fe',
+          job_title: 'Frontend Engineer',
+          company_name: 'InterviewXpert',
+          language: 'English',
+          max_duration_seconds: 180,
+          call_status: 'scheduled',
+          scheduled_for_ms: Date.now() - 5_000,
+          bypass_match_gate: true,
+          bypass_prescreen_gate: true,
+          attempt_number: 1,
+          consent_status: 'granted',
+          recruiter_id: 'rec_1',
+          recruiter_name: 'Auto Scheduler',
+          team_id: 'team_1',
+          questions_json: [
+            { id: 'q_fe_1', category: 'technical', question: 'Walk me through your Next.js architecture.' },
+          ],
+          created_at_ms: Date.now() - 60_000,
+        },
+      },
+    });
+
+    // 1. Candidate says "Call me tomorrow at 3 pm" -> automatically schedules a follow-up call slot
+    const initSnap = await db.collection('ai_screenings').doc('scr_init_cb').get();
+    const afterCallback = await processCompletedOrUpdatedAttempt({
+      db,
+      screeningDocRef: initSnap.ref,
+      screeningData: initSnap.data(),
+      sarvamPayload: {
+        attempt_id: 'att_init_1',
+        status: 'completed',
+        duration: 22,
+        failure_reason: 'NO_FAILURE_REASON',
+        transcript: [
+          { role: 'assistant', text: 'Hi Aaradhya, is now good for your Frontend Engineer screening?' },
+          { role: 'user', text: 'Call me tomorrow at 3 pm please.' },
+        ],
+      },
+      allowShortRecordingWait: false,
+    });
+
+    assert.equal(afterCallback.call_status, 'callback_requested');
+    assert.equal(afterCallback.auto_scheduled_callback, true);
+    assert.equal(afterCallback.rescheduled_to_id, 'scr_cb_scr_init_cb');
+
+    const autoSchedSnap = await db.collection('ai_screenings').doc('scr_cb_scr_init_cb').get();
+    assert.equal(autoSchedSnap.exists, true);
+    assert.equal(autoSchedSnap.data().call_status, 'scheduled');
+    assert.equal(autoSchedSnap.data().auto_scheduled_from_callback, true);
+    assert.ok(autoSchedSnap.data().scheduled_for_ms > Date.now());
+
+    // 2. If Aaradhya herself calls our inbound agent at 3 PM, it supersedes the pending scheduled slot
+    // and runs her assigned Frontend Engineer screening with personalized questions!
+    const inboundRes = await handleInboundOnStartFallback({
+      db,
+      body: {
+        channel_direction: 'inbound',
+        attempt_id: 'NO_JOB_ID',
+        interaction_id: '20261206/inb-callback-3pm',
+        user_contact: '+919511779317',
+      },
+      query: {},
+    });
+    assert.equal(inboundRes.isNewCaller, false);
+    assert.equal(inboundRes.callerKnown, true);
+    assert.equal(inboundRes.agentVariables.job_title, 'Frontend Engineer');
+    assert.equal(inboundRes.questions[0].question, 'Describe your React optimization project.');
+
+    const supersededSnap = await db.collection('ai_screenings').doc('scr_cb_scr_init_cb').get();
+    assert.equal(supersededSnap.data().call_status, 'cancelled');
+    assert.equal(supersededSnap.data().completed_via_inbound_id, inboundRes.screeningId);
+
+    // Completing her inbound call evaluates Q&A and produces a full scorecard just like an outbound call
+    const completedInbound = await upsertInboundScreeningFromSarvamPayload({
+      db,
+      sarvamPayload: {
+        attempt_id: 'NO_JOB_ID',
+        interaction_id: '20261206/inb-callback-3pm',
+        channel_direction: 'inbound',
+        connectivity_status: 'connected',
+        user_contact: '+919511779317',
+        duration_in_seconds: 145,
+      },
+      defaultTeamId: 'team_1',
+    });
+    assert.equal(completedInbound.call_direction, 'inbound');
+    assert.equal(completedInbound.call_status, 'completed');
+    assert.ok(completedInbound.scorecard_json && completedInbound.scorecard_json.overall_score > 0);
+    assert.equal(completedInbound.scorecard_json.score_band !== 'Not Evaluated', true);
+
+    // 3. Cron/unattended execution dials only overdue scr_due_slot (NOT the superseded slot!)
+    const cronPayload = await executeDueScheduledScreenings({ db, actor: null, req: null });
+    assert.equal(cronPayload.totalDueFound, 1);
+    assert.equal(cronPayload.executedCount, 1);
+    assert.deepEqual(dialedPhones, ['+919822334455']);
+  } finally {
+    global.fetch = prevFetch;
+    for (const [k, v] of Object.entries(prevEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+
+test('Scenario 34: Sarvam agent variables pass complete JD salary, company info, perks/customFields, and pause/no-jump patience guardrails', () => {
+  const candidate = {
+    id: 'cand_jd_full',
+    name: 'Siddharth Verma',
+    totalExperienceYears: 4,
+    skills: ['React', 'Node.js', 'AWS'],
+    currentCompany: 'CloudCraft',
+  };
+
+  const fullJob = {
+    id: 'job_jd_full',
+    title: 'Senior Full-Stack Engineer',
+    companyName: 'Apex Precision Systems Pvt. Ltd.',
+    companyDetails:
+      'Founded in 2016, 250+ engineers, SaaS + industrial automation across Pune and Bengaluru. Reach hr@apex.example.com or 9876543210.',
+    salaryRange: '14 - 20 LPA',
+    location: 'Pune',
+    workMode: 'Hybrid',
+    employmentType: 'Full-time',
+    department: 'Engineering',
+    qualifications: 'B.E. / B.Tech in CS/IT',
+    minExperience: 3,
+    maxExperience: 6,
+    skills: ['React', 'Node.js', 'TypeScript', 'PostgreSQL'],
+    description:
+      'Build real-time telemetry dashboards and scalable microservices. Lead code reviews and mentor junior developers.',
+    customFields: [
+      { key: 'Shift Timing', value: '10 AM - 7 PM IST' },
+      { key: 'Perks', value: 'Health Insurance + Hybrid flexibility + Annual bonus' },
+    ],
+    deadline: '2026-12-31',
+  };
+
+  const ctx = buildSanitizedScreeningContext(candidate, fullJob);
+  assert.equal(ctx.company_name, 'Apex Precision Systems Pvt. Ltd.');
+  assert.ok(ctx.company_details.includes('250+ engineers'));
+  assert.ok(!ctx.company_details.includes('hr@apex.example.com'), 'Email PII must be scrubbed');
+  assert.ok(!ctx.company_details.includes('9876543210'), 'Phone PII must be scrubbed');
+  assert.equal(ctx.salary_range, '14 - 20 LPA');
+  assert.equal(ctx.employment_type, 'Full-time');
+  assert.equal(ctx.work_mode, 'Hybrid');
+  assert.equal(ctx.department, 'Engineering');
+  assert.equal(ctx.qualifications, 'B.E. / B.Tech in CS/IT');
+  assert.equal(ctx.custom_fields.length, 2);
+  assert.ok(ctx.job_full_brief.includes('Salary/CTC: 14 - 20 LPA'));
+  assert.ok(ctx.job_full_brief.includes('Shift Timing: 10 AM - 7 PM IST'));
+
+  const vars = buildSarvamAgentVariables({
+    screeningId: 'scr_jd_full',
+    ctx,
+    questions: [
+      { id: 'q1', category: 'core_skills', question: 'Tell me about your React and Node.js architecture experience.' },
+    ],
+    preferredLanguage: 'Auto',
+    maxDurationSeconds: 180,
+  });
+
+  // Explicit 6 Sarvam Agent JD variables requested for v7 + full context aliases
+  assert.equal(vars.user_name, 'Siddharth');
+  assert.equal(vars.candidate_name, 'Siddharth');
+  assert.equal(vars.salary_range, '14 - 20 LPA');
+  assert.ok(vars.company_overview.includes('Apex Precision Systems Pvt. Ltd.'));
+  assert.ok(vars.company_overview.includes('250+ engineers'));
+  assert.equal(vars.experience_required, '3-6 years');
+  assert.ok(vars.job_responsibilities.includes('telemetry dashboards'));
+  assert.ok(vars.required_skills.includes('React'));
+  assert.ok(vars.benefits_perks.includes('Health Insurance'));
+  assert.ok(vars.benefits_perks.includes('10 AM - 7 PM IST'));
+  assert.equal(vars.work_arrangement, 'Hybrid · Full-time');
+  assert.equal(vars.required_qualifications, 'B.E. / B.Tech in CS/IT');
+  assert.ok(vars.resume_summary.includes('4y exp'));
+  assert.ok(vars.screening_questions.includes('[JOB & COMPANY DETAILS:'));
+
+  // Missing JD salary passes empty string so agent safely defers to recruitment team
+  const minimalCtx = buildSanitizedScreeningContext(candidate, {
+    id: 'job_min',
+    title: 'Support Engineer',
+    companyName: 'CloudCraft Partners',
+  });
+  const minimalVars = buildSarvamAgentVariables({
+    screeningId: 'scr_min',
+    ctx: minimalCtx,
+    questions: [{ id: 'q1', category: 'general', question: 'Walk me through your support experience.' }],
+    preferredLanguage: 'English',
+    maxDurationSeconds: 180,
+  });
+  assert.equal(minimalVars.salary_range, '');
+  assert.equal(minimalVars.benefits_perks, '');
+  assert.equal(minimalVars.company_overview, 'CloudCraft Partners');
+
+  // Patience / pause & no-question-jumping guardrails present without harsh rushing phrase
+  assert.ok(vars.strict_time_limit_prompt.includes('Never jump to the next question'));
+  assert.ok(vars.strict_time_limit_prompt.includes('2 to 4 second pauses'));
+  assert.ok(!vars.strict_time_limit_prompt.includes('under 18 words'));
+  assert.ok(vars.language_check_prompt.includes('never interrupt 2-3s thinking pauses'));
+});

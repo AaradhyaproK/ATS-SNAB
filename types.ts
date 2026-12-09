@@ -476,6 +476,7 @@ export interface AiScreeningScorecard {
 export interface AiScreeningTeamSettings {
   min_match_score: number;
   require_prescreen_before_call: boolean;
+  auto_schedule_callbacks?: boolean;
   default_max_duration_seconds: number;
 }
 
@@ -577,6 +578,10 @@ export interface AiScreeningRecord {
   reschedule_count?: number;
   reschedule_note?: string | null;
   attempt_number?: number;
+  auto_scheduled_from_callback?: boolean;
+  auto_scheduled_callback?: boolean;
+  completed_via_inbound_id?: string | null;
+  cancel_reason?: string | null;
   cancelled_at?: string | null;
   last_schedule_error?: string | null;
   recruiter_decision: AiScreeningRecruiterDecision | null;

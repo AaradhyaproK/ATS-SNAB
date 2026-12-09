@@ -265,6 +265,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const handleSaveScreeningSettings = async (patch: {
     min_match_score?: number;
     require_prescreen_before_call?: boolean;
+    auto_schedule_callbacks?: boolean;
     default_max_duration_seconds?: number;
   }) => {
     setSavingSettings(true);
@@ -294,6 +295,44 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [pendingCallsCount]);
+
+  // Automatic client-side scheduler trigger: fires right when a queued scheduled call reaches its timestamp
+  useEffect(() => {
+    if (scheduledCalls.length === 0) return;
+    let cancelled = false;
+
+    const runDueCheck = async () => {
+      if (cancelled) return;
+      try {
+        const res = await processDueScheduledScreenings();
+        if (!cancelled && res.executedCount > 0) {
+          await loadUsage({ silent: true });
+        }
+      } catch {
+        // Silent background retry
+      }
+    };
+
+    const now = Date.now();
+    const dueNow = scheduledCalls.some((c) => Number(c.scheduled_for_ms || 0) <= now);
+    if (dueNow) {
+      runDueCheck();
+    }
+
+    const futureTimestamps = scheduledCalls
+      .map((c) => Number(c.scheduled_for_ms || 0))
+      .filter((ms) => Number.isFinite(ms) && ms > now);
+    const delayMs =
+      futureTimestamps.length > 0
+        ? Math.max(2000, Math.min(60_000, Math.min(...futureTimestamps) - now + 1500))
+        : 30_000;
+
+    const timer = window.setTimeout(runDueCheck, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [scheduledCalls]);
 
   useEffect(() => {
     return () => {
@@ -1389,6 +1428,23 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                     Require WhatsApp Pre-Screen First
                   </span>
                 </label>
+
+                <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-[#E4E7DC] bg-[#F8F9F5] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={savingSettings}
+                    checked={usage.settings?.auto_schedule_callbacks !== false}
+                    onChange={(e) =>
+                      handleSaveScreeningSettings({
+                        auto_schedule_callbacks: e.target.checked,
+                      })
+                    }
+                    className="w-3.5 h-3.5 accent-emerald-600 cursor-pointer"
+                  />
+                  <span className="text-[11px] font-bold text-[#111215]">
+                    Auto-Schedule Callbacks
+                  </span>
+                </label>
               </div>
             </div>
 
@@ -1409,7 +1465,7 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                       )}
                     </div>
                     <p className="text-[11px] text-[#575A51] mt-0.5">
-                      Candidates who missed earlier rings are queued for retry. Dial due calls anytime with one click.
+                      Scheduled calls auto-dial at their exact slot (or automatically route to their assigned screening if the candidate calls our agent directly).
                     </p>
                   </div>
                 </div>

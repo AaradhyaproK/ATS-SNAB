@@ -313,12 +313,12 @@ export async function resolveSarvamAppVersionForCall(
   throw err;
 }
 
-export async function getSarvamAgentRuntimeInfo(cfgInput = null) {
+export async function getSarvamAgentRuntimeInfo(cfgInput = null, options = {}) {
   const cfg = cfgInput || getSarvamConfig();
   let deployed = null;
   if (cfg.configured) {
     try {
-      const items = await fetchSarvamDeployments(cfg);
+      const items = await fetchSarvamDeployments(cfg, options);
       deployed = selectBestDeploymentForApp(items, {
         appId: cfg.appId,
         deploymentId: cfg.deploymentId,

@@ -193,12 +193,53 @@ export function buildSanitizedScreeningContext(candidate = {}, job = {}) {
         ? `${jobMinExp}+ years`
         : String(job.experience || 'Not specified');
 
-  const salaryStr = String(job.salaryRange || job.salary || '').toLowerCase();
+  const rawSalary = String(
+    job.salaryRange ||
+      job.salary ||
+      job.ctc ||
+      (job.minSalary && job.maxSalary ? `${job.minSalary} - ${job.maxSalary}` : job.minSalary || job.maxSalary || '')
+  ).trim();
+  const salaryStr = rawSalary.toLowerCase();
   const employmentStr = String(job.employmentType || '').toLowerCase();
   const salaryRelevant =
     !employmentStr.includes('volunteer') &&
     !employmentStr.includes('unpaid') &&
     !salaryStr.includes('unpaid');
+  const salaryRangeDisplay = rawSalary
+    ? stripPiiFromText(rawSalary).slice(0, 120)
+    : !salaryRelevant
+      ? 'Unpaid / Volunteer'
+      : '';
+
+  const companyDetails = stripPiiFromText(
+    String(job.companyDetails || job.companyProfile || job.aboutCompany || '')
+  )
+    .trim()
+    .slice(0, 1200);
+  const department = String(job.department || job.industryName || job.category || '').trim().slice(0, 140);
+  const employmentType = String(job.employmentType || '').trim().slice(0, 80);
+  const workMode = String(job.workMode || job.workType || job.locationType || '').trim().slice(0, 80);
+  const qualifications = stripPiiFromText(
+    String(job.qualifications || job.education || '')
+  )
+    .trim()
+    .slice(0, 220);
+  const jobDeadline = String(job.deadline || '').trim().slice(0, 60);
+  const customFields = Array.isArray(job.customFields)
+    ? job.customFields
+        .map((cf) => ({
+          key: String(cf?.key || '').trim().slice(0, 80),
+          value: stripPiiFromText(String(cf?.value || '')).trim().slice(0, 200),
+        }))
+        .filter((cf) => cf.key && cf.value)
+        .slice(0, 15)
+    : [];
+
+  const explicitBenefits = Array.isArray(job.benefits || job.perks || job.benefitsPerks)
+    ? toStringArray(job.benefits || job.perks || job.benefitsPerks, 10)
+    : String(job.benefits || job.perks || job.benefitsPerks || '').trim()
+      ? [stripPiiFromText(String(job.benefits || job.perks || job.benefitsPerks)).trim().slice(0, 300)]
+      : [];
 
   const candidateFirstName = String(candidate.name || 'Candidate').trim().split(/\s+/)[0] || 'Candidate';
 
@@ -216,6 +257,42 @@ export function buildSanitizedScreeningContext(candidate = {}, job = {}) {
   ).trim();
   const preScreenPassed =
     String(candidate.preScreenStatus || '').toLowerCase() === 'passed';
+
+  const jobTitleClean = String(job.title || job.jobTitle || job.roleName || 'Open Role').trim();
+  const companyNameClean = String(job.companyName || job.company || 'our client').trim();
+  const companyOverviewClean = [
+    companyNameClean && companyNameClean.toLowerCase() !== 'our client' ? companyNameClean : '',
+    companyDetails,
+  ]
+    .filter(Boolean)
+    .join(' — ')
+    .slice(0, 1200);
+  const jobLocationClean = String(job.location || job.city || '').trim();
+  const customFieldsText = customFields.map((cf) => `${cf.key}: ${cf.value}`).join(' | ');
+  const benefitsPerksClean = Array.from(
+    new Set([
+      ...explicitBenefits,
+      ...(customFieldsText ? [customFieldsText] : []),
+    ])
+  )
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 600);
+  const fullBriefParts = [
+    `Role: ${jobTitleClean}`,
+    `Company: ${companyNameClean}`,
+    companyDetails ? `About Company: ${companyDetails}` : '',
+    salaryRangeDisplay ? `Salary/CTC: ${salaryRangeDisplay}` : '',
+    jobLocationClean ? `Location: ${jobLocationClean}${workMode ? ` (${workMode})` : ''}` : workMode ? `Work Mode: ${workMode}` : '',
+    employmentType ? `Employment Type: ${employmentType}` : '',
+    department ? `Department: ${department}` : '',
+    requiredExperience && requiredExperience !== 'Not specified' ? `Experience Required: ${requiredExperience}` : '',
+    qualifications ? `Qualifications: ${qualifications}` : '',
+    jobSkills.length ? `Key Skills: ${jobSkills.join(', ')}` : '',
+    cleanJdDesc ? `Job Description: ${cleanJdDesc}` : '',
+    benefitsPerksClean ? `Benefits & Perks: ${benefitsPerksClean}` : '',
+    jobDeadline ? `Application Deadline: ${jobDeadline}` : '',
+  ].filter(Boolean);
 
   return {
     candidate_name: String(candidate.name || 'Candidate').trim(),
@@ -235,13 +312,26 @@ export function buildSanitizedScreeningContext(candidate = {}, job = {}) {
     known_current_ctc: knownCurrentCtc,
     prescreen_passed: preScreenPassed,
     resume_analysis_status: resumeAnalysisStatus,
-    job_title: String(job.title || job.jobTitle || 'Open Role').trim(),
-    company_name: String(job.companyName || job.company || 'our client').trim(),
-    job_location: String(job.location || job.city || '').trim(),
+    job_title: jobTitleClean,
+    company_name: companyNameClean,
+    company_details: companyDetails,
+    company_overview: companyOverviewClean,
+    salary_range: salaryRangeDisplay,
+    job_salary: salaryRangeDisplay,
+    job_location: jobLocationClean,
+    work_mode: workMode,
+    employment_type: employmentType,
+    department,
+    qualifications,
+    job_deadline: jobDeadline,
+    custom_fields: customFields,
+    custom_fields_text: customFieldsText,
+    benefits_perks: benefitsPerksClean,
     required_skills: jobSkills,
     required_experience: requiredExperience,
     job_responsibilities: responsibilities,
     job_description_excerpt: cleanJdDesc,
+    job_full_brief: fullBriefParts.join('\n').slice(0, 2400),
     salary_relevant: salaryRelevant,
   };
 }
@@ -729,10 +819,38 @@ export function buildSarvamAgentVariables({
   const formattedQuestions = (questions || [])
     .map((q, idx) => `${idx + 1}. [${q.category}] ${q.question}`)
     .join('\n');
-  const strictLimitBanner = `[STRICT ${targetMinutes}-MINUTE BUDGET (${safeMaxDuration}s MAX): Ask only these ${
+
+  const benefitsText = ctx.benefits_perks || ctx.custom_fields_text || '';
+  const experienceText =
+    ctx.required_experience && ctx.required_experience !== 'Not specified'
+      ? ctx.required_experience
+      : '';
+  const companyOverviewText = ctx.company_overview || ctx.company_details || (
+    ctx.company_name && ctx.company_name.toLowerCase() !== 'our client' ? ctx.company_name : ''
+  );
+
+  const jobAndCompanyFacts = [
+    ctx.company_name ? `Company: ${ctx.company_name}` : '',
+    ctx.company_details ? `About Company: ${ctx.company_details}` : '',
+    ctx.salary_range ? `Salary / CTC Offered: ${ctx.salary_range}` : '',
+    ctx.job_location ? `Job Location: ${ctx.job_location}${ctx.work_mode ? ` (${ctx.work_mode})` : ''}` : ctx.work_mode ? `Work Mode: ${ctx.work_mode}` : '',
+    ctx.employment_type ? `Type: ${ctx.employment_type}` : '',
+    ctx.department ? `Department: ${ctx.department}` : '',
+    ctx.qualifications ? `Qualifications: ${ctx.qualifications}` : '',
+    experienceText ? `Required Experience: ${experienceText}` : '',
+    benefitsText ? `Benefits & Perks: ${benefitsText}` : '',
+    ctx.job_description_excerpt ? `Role Summary: ${ctx.job_description_excerpt}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  const turnTakingPatienceRule =
+    'PATIENT LISTENING & NO QUESTION JUMPING: Never jump to the next question until the candidate finishes answering the current question completely. Allow 2 to 4 second pauses while the candidate thinks; if they say an incomplete sentence, filler word, or "wait/one second", stay silent or briefly say "Take your time" and wait for their real answer before moving on. If the candidate asks about salary, company details, shift, perks, or role info, answer accurately using [JOB & COMPANY DETAILS], then return to your current question.';
+
+  const strictLimitBanner = `[STRICT ${targetMinutes}-MINUTE BUDGET (${safeMaxDuration}s MAX): Ask these ${
     (questions || []).length
-  } short questions concisely (no unnecessary follow-ups). Wrap up by ${softWrapUpSeconds}s elapsed (Call Length) and call end_call BEFORE ${safeMaxDuration}s.]`;
-  const strictTimeLimitPrompt = `STRICT CALL TIME LIMIT: Finish the entire screening interview, say one brief thank-you sentence, and call the end_call tool BEFORE ${safeMaxDuration} seconds (${targetMinutes} minutes) elapse. If Call Length reaches ${softWrapUpSeconds} seconds, stop asking new questions immediately, thank the candidate briefly, and invoke end_call. Keep every spoken turn crisp and under 18 words.`;
+  } questions ONE AT A TIME. ${turnTakingPatienceRule} Wrap up gracefully by ${softWrapUpSeconds}s.]`;
+  const strictTimeLimitPrompt = `TURN-TAKING & TIME RULES: ${turnTakingPatienceRule} Complete the screening gracefully before ${safeMaxDuration} seconds (${targetMinutes} minutes). If Call Length exceeds ${softWrapUpSeconds} seconds, finish the candidate's current answer, thank them briefly, and call end_call. Ask one concise question per turn.`;
 
   const candidateDisplayName = ctx.candidate_first_name || ctx.candidate_name || 'Candidate';
   const summaryFallback =
@@ -748,18 +866,38 @@ export function buildSarvamAgentVariables({
       ? `Hello, this is the InterviewXpert AI screening assistant calling about your ${ctx.job_title || 'job'} application. Is this a good time to talk? Would you like to continue in ${preferredLanguage}, or do you prefer English, Hindi, or Marathi?`
       : `Hello, this is the InterviewXpert AI screening assistant calling about your ${ctx.job_title || 'job'} application. Is this a good time to talk, and which language are you comfortable with — English, Hindi, or Marathi?`;
 
+  const responsibilitiesBase =
+    (ctx.job_responsibilities || []).slice(0, 4).join(' | ') ||
+    (ctx.job_description_excerpt || '').slice(0, 600) ||
+    ctx.job_title ||
+    'Role-relevant responsibilities';
+
   return {
     screening_id: String(screeningId),
     platform_name: 'InterviewXpert',
     company_name: ctx.company_name || 'Hiring Team',
+    company_overview: companyOverviewText,
+    company_details: ctx.company_details || '',
     user_name: candidateDisplayName,
     candidate_name: candidateDisplayName,
     job_title: ctx.job_title || 'Open Position',
+    salary_range: ctx.salary_range || '',
+    job_salary: ctx.salary_range || '',
+    experience_required: experienceText,
     required_experience: ctx.required_experience || 'Not specified',
     required_skills: (ctx.required_skills || []).slice(0, 10).join(', ') || 'Role-relevant skills',
+    job_responsibilities: responsibilitiesBase.slice(0, 900),
+    benefits_perks: benefitsText,
+    work_arrangement:
+      [ctx.work_mode, ctx.employment_type].filter(Boolean).join(' · ') || 'Not specified',
+    employment_type: ctx.employment_type || 'Full-time',
+    department: ctx.department || 'Not specified',
+    required_qualifications: ctx.qualifications || 'Not specified',
     job_location: ctx.job_location || 'Not specified',
+    job_description: (ctx.job_description_excerpt || '').slice(0, 1500) || ctx.job_title || 'Not specified',
+    job_custom_fields: ctx.custom_fields_text || '',
+    job_full_brief: ctx.job_full_brief || jobAndCompanyFacts || ctx.job_title || 'Not specified',
     resume_summary: summaryFallback.slice(0, 500),
-    job_responsibilities: (ctx.job_responsibilities || []).slice(0, 3).join(' | ').slice(0, 450) || ctx.job_title,
     candidate_experience_years:
       ctx.total_experience_years !== null ? String(ctx.total_experience_years) : 'Not specified',
     candidate_current_role: ctx.current_role || 'Not specified',
@@ -777,14 +915,14 @@ export function buildSarvamAgentVariables({
     preferred_voice_gender: 'female',
     opening_greeting: openingGreeting,
     language_check_prompt:
-      `In your very first opening line (${openingGreeting}), confirm it is a good time AND ask which language they prefer (English, Hindi, or Marathi). If the candidate says they are busy or asks for a callback, politely ask what date and exact time works best to call back, confirm you will schedule the recall, and call end_call right away. Otherwise switch immediately to their chosen language in a natural female voice, complete within ${targetMinutes} minutes (${safeMaxDuration}s max), and call end_call before ${safeMaxDuration}s.`,
+      `In your very first opening line (${openingGreeting}), confirm it is a good time AND ask which language they prefer (English, Hindi, or Marathi). If the candidate says they are busy or asks for a callback, politely ask what date and exact time works best to call back, confirm you will schedule the recall, and call end_call right away. Otherwise switch immediately to their chosen language in a natural female voice. Wait patiently for each complete answer (never interrupt 2-3s thinking pauses or jump questions early), answer any candidate questions about salary/company/shift from [JOB & COMPANY DETAILS], complete within ${targetMinutes} minutes (${safeMaxDuration}s max), and call end_call before ${safeMaxDuration}s.`,
     max_duration_seconds: String(safeMaxDuration),
     target_duration_minutes: String(targetMinutes),
     soft_wrap_up_seconds: String(softWrapUpSeconds),
     question_count: String((questions || []).length),
     strict_time_limit_prompt: strictTimeLimitPrompt,
     ...(preScreenNote ? { prescreen_summary: preScreenNote } : {}),
-    screening_questions: `${strictLimitBanner}\n${formattedQuestions}`.trim(),
+    screening_questions: `${strictLimitBanner}\n${jobAndCompanyFacts ? `[JOB & COMPANY DETAILS: ${jobAndCompanyFacts}]\n` : ''}${formattedQuestions}`.trim(),
   };
 }
 

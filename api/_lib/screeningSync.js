@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getServerTimestamp } from './firebaseServer.js';
 import {
   fetchSarvamAttempts,
@@ -17,6 +18,7 @@ import {
 } from './questionGenerator.js';
 import {
   getScreeningPolicyConfig,
+  getTeamScreeningSettings,
   computeEstimatedCostInr,
   computeNextRetryDelayMs,
   incrementUsageCounters,
@@ -518,6 +520,128 @@ export async function processCompletedOrUpdatedAttempt({
 
   await screeningDocRef.set(updatePayload, { merge: true });
 
+  // Auto-schedule follow-up call when candidate requested a specific future callback time
+  let autoSchedulePatch = {};
+  if (
+    callStatus === 'callback_requested' &&
+    extractedAnswers?.callback_suggested_ms &&
+    !screeningData.rescheduled_to_id &&
+    !screeningData.superseded_by_inbound_id &&
+    !screeningData.auto_scheduled_from_callback_id &&
+    screeningData.candidate_id &&
+    screeningData.candidate_id !== 'inbound_caller' &&
+    screeningData.job_id &&
+    screeningData.team_id
+  ) {
+    const cbMs = Number(extractedAnswers.callback_suggested_ms);
+    const cbNowMs = Date.now();
+    const maxCbMs = cbNowMs + 14 * 24 * 60 * 60 * 1000;
+    if (Number.isFinite(cbMs) && cbMs > cbNowMs + 90_000 && cbMs <= maxCbMs) {
+      try {
+        const teamSettings = await getTeamScreeningSettings(db, screeningData.team_id);
+        if (teamSettings.auto_schedule_callbacks !== false) {
+          const autoSchedId = `scr_cb_${screeningDocRef.id}`;
+          const existingForCand = await db
+            .collection('ai_screenings')
+            .where('candidate_id', '==', String(screeningData.candidate_id))
+            .limit(20)
+            .get();
+
+          const alreadyQueued = existingForCand.docs.some((d) => {
+            if (d.id === autoSchedId || d.id === screeningDocRef.id) return false;
+            const r = d.data() || {};
+            return (
+              r.job_id === String(screeningData.job_id) &&
+              ['scheduled', 'initiated', 'ringing', 'in_progress', 'queued'].includes(r.call_status)
+            );
+          });
+
+          if (!alreadyQueued) {
+            const cbIso = new Date(cbMs).toISOString();
+            const langPref =
+              extractedAnswers?.preferred_language ||
+              screeningData.language ||
+              'Auto';
+            const autoRecord = {
+              id: autoSchedId,
+              call_direction: 'outbound',
+              candidate_id: String(screeningData.candidate_id),
+              candidate_email: String(screeningData.candidate_email || '').toLowerCase(),
+              candidate_name: resolvedCandidateName || screeningData.candidate_name || 'Candidate',
+              candidate_phone: screeningData.candidate_phone || '',
+              candidate_resume_url: screeningData.candidate_resume_url || null,
+              candidate_resume_file_name: screeningData.candidate_resume_file_name || null,
+              candidate_resume_text: screeningData.candidate_resume_text || null,
+              job_id: String(screeningData.job_id),
+              job_title: resolvedJobTitle || screeningData.job_title || '',
+              company_name: screeningData.company_name || '',
+              recruiter_id: screeningData.recruiter_id || screeningData.team_id,
+              recruiter_name: screeningData.recruiter_name || 'Auto Scheduler',
+              team_id: screeningData.team_id,
+              share_token: crypto.randomBytes(16).toString('hex'),
+              share_enabled: true,
+              sarvam_attempt_id: null,
+              sarvam_interaction_id: null,
+              sarvam_agent_id: null,
+              sarvam_app_version: null,
+              language: langPref,
+              detected_language: langPref,
+              max_duration_seconds: Number(screeningData.max_duration_seconds) || 180,
+              questions_json: Array.isArray(screeningData.questions_json)
+                ? screeningData.questions_json
+                : [],
+              sanitized_context_json: screeningData.sanitized_context_json || {},
+              call_status: 'scheduled',
+              call_duration: 0,
+              call_started_at: null,
+              call_ended_at: null,
+              scheduled_for: cbIso,
+              scheduled_for_ms: cbMs,
+              rescheduled_from_id: screeningDocRef.id,
+              reschedule_note: extractedAnswers.callback_time_text
+                ? `Auto-scheduled callback: ${extractedAnswers.callback_time_text}`
+                : 'Auto-scheduled from candidate callback request',
+              auto_scheduled_from_callback: true,
+              auto_scheduled_from_callback_id: screeningDocRef.id,
+              attempt_number: Number(screeningData.attempt_number || 1) + 1,
+              transcript_json: [],
+              extracted_answers_json: createEmptyExtractedAnswers(langPref),
+              screening_summary: '',
+              structured_summary_json: null,
+              recording_storage_key: null,
+              recording_status: 'pending',
+              consent_status: screeningData.consent_status || 'granted',
+              consent_record_id: screeningData.consent_record_id || null,
+              match_score: screeningData.match_score ?? null,
+              prescreen_status: screeningData.prescreen_status || null,
+              bypass_match_gate: true,
+              bypass_prescreen_gate: true,
+              recruiter_decision: null,
+              recruiter_notes: '',
+              estimated_cost_inr: 0,
+              usage_finalized: false,
+              created_at: getServerTimestamp(),
+              updated_at: getServerTimestamp(),
+              created_at_ms: cbNowMs,
+              updated_at_ms: cbNowMs,
+            };
+
+            await db.collection('ai_screenings').doc(autoSchedId).set(autoRecord, { merge: true });
+            autoSchedulePatch = {
+              rescheduled_to_id: autoSchedId,
+              rescheduled_for: cbIso,
+              rescheduled_for_ms: cbMs,
+              auto_scheduled_callback: true,
+            };
+            await screeningDocRef.set(autoSchedulePatch, { merge: true });
+          }
+        }
+      } catch (autoErr) {
+        console.warn('[ScreeningSync] Auto-schedule callback warning:', autoErr?.message);
+      }
+    }
+  }
+
   if (shouldRecordUsage && screeningData.team_id) {
     await incrementUsageCounters(db, screeningData.team_id, {
       callsConnected: connected ? 1 : 0,
@@ -531,6 +655,7 @@ export async function processCompletedOrUpdatedAttempt({
     id: screeningDocRef.id,
     ...screeningData,
     ...updatePayload,
+    ...autoSchedulePatch,
   };
 }
 

@@ -121,6 +121,7 @@ export async function getTeamScreeningSettings(db, teamId) {
   const defaults = {
     min_match_score: policy.defaultMinMatchScore,
     require_prescreen_before_call: false,
+    auto_schedule_callbacks: true,
     default_max_duration_seconds: policy.defaultMaxDurationSeconds,
   };
 
@@ -140,6 +141,10 @@ export async function getTeamScreeningSettings(db, teamId) {
           ? Math.min(100, Math.round(minScoreNum))
           : defaults.min_match_score,
       require_prescreen_before_call: Boolean(data.require_prescreen_before_call),
+      auto_schedule_callbacks:
+        data.auto_schedule_callbacks !== undefined
+          ? Boolean(data.auto_schedule_callbacks)
+          : defaults.auto_schedule_callbacks,
       default_max_duration_seconds:
         Number.isFinite(durNum) && durNum >= 120
           ? Math.min(policy.maxDurationSeconds, Math.round(durNum))

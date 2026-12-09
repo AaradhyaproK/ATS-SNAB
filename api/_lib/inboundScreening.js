@@ -118,6 +118,96 @@ async function queryFirstMatchingDoc(db, collectionName, fields, phoneVariants) 
   return null;
 }
 
+async function queryScreeningDocsForPhone(db, phoneVariants) {
+  const docMap = new Map();
+  for (const phoneVal of phoneVariants) {
+    try {
+      const snap = await db
+        .collection('ai_screenings')
+        .where('candidate_phone', '==', phoneVal)
+        .limit(15)
+        .get();
+      if (snap && !snap.empty) {
+        for (const d of snap.docs) {
+          if (!docMap.has(d.id)) docMap.set(d.id, d);
+        }
+      }
+    } catch {
+      // Ignore single query error
+    }
+  }
+  const allDocs = Array.from(docMap.values());
+  const pendingScheduledDocs = allDocs
+    .filter((d) => d.data()?.call_status === 'scheduled')
+    .sort((a, b) => (Number(a.data()?.scheduled_for_ms) || 0) - (Number(b.data()?.scheduled_for_ms) || 0));
+
+  const sortedByRecent = [...allDocs].sort(
+    (a, b) => (Number(b.data()?.created_at_ms) || 0) - (Number(a.data()?.created_at_ms) || 0)
+  );
+  const preferredDoc =
+    pendingScheduledDocs[0] ||
+    sortedByRecent.find(
+      (d) => d.data()?.job_id && Array.isArray(d.data()?.questions_json) && d.data().questions_json.length > 0
+    ) ||
+    sortedByRecent.find((d) => Boolean(d.data()?.job_id)) ||
+    sortedByRecent[0] ||
+    null;
+
+  return {
+    preferredDoc,
+    pendingScheduledDocs,
+  };
+}
+
+export async function supersedePendingScheduledCallsOnInbound(db, pendingScheduledDocs = [], inboundDocId) {
+  if (!Array.isArray(pendingScheduledDocs) || pendingScheduledDocs.length === 0 || !inboundDocId) {
+    return 0;
+  }
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  let updatedCount = 0;
+
+  for (const schedSnap of pendingScheduledDocs) {
+    const sData = typeof schedSnap?.data === 'function' ? schedSnap.data() : schedSnap;
+    const schedId = schedSnap?.id || sData?.id;
+    if (!schedId || sData?.call_status !== 'scheduled') continue;
+    const targetRef = schedSnap?.ref || db.collection('ai_screenings').doc(schedId);
+    await targetRef
+      .set(
+        {
+          call_status: 'cancelled',
+          cancelled_at: nowIso,
+          cancel_reason: 'Candidate called our inbound screening line directly.',
+          completed_via_inbound_id: inboundDocId,
+          rescheduled_to_id: inboundDocId,
+          updated_at: getServerTimestamp(),
+          updated_at_ms: nowMs,
+        },
+        { merge: true }
+      )
+      .catch(() => {});
+
+    if (sData?.rescheduled_from_id) {
+      await db
+        .collection('ai_screenings')
+        .doc(String(sData.rescheduled_from_id))
+        .set(
+          {
+            superseded_by_inbound_id: inboundDocId,
+            rescheduled_to_id: inboundDocId,
+            updated_at: getServerTimestamp(),
+            updated_at_ms: nowMs,
+          },
+          { merge: true }
+        )
+        .catch(() => {});
+    }
+    updatedCount += 1;
+  }
+
+  return updatedCount;
+}
+
 export async function resolveCandidateAndJobByPhone(db, rawPhone) {
   const e164Phone = normalizePhoneToE164(rawPhone) || String(rawPhone || '').trim() || null;
   const variants = extractPhoneQueryVariants(rawPhone);
@@ -128,20 +218,23 @@ export async function resolveCandidateAndJobByPhone(db, rawPhone) {
       candidate: null,
       job: null,
       existingScreening: null,
+      pendingScheduledDocs: [],
       teamId: null,
       recruiterId: null,
       recruiterName: null,
     };
   }
 
-  const [dumpSnap, candAppSnap, jobAppSnap, prevScreeningSnap] = await Promise.all([
+  const [dumpSnap, candAppSnap, jobAppSnap, screeningLookup] = await Promise.all([
     queryFirstMatchingDoc(db, 'resumeDumpCandidates', ['phone', 'phoneNumber'], variants),
     queryFirstMatchingDoc(db, 'candidateApplications', ['phone', 'candidatePhone', 'phoneNumber'], variants),
     queryFirstMatchingDoc(db, 'jobApplications', ['phone', 'candidatePhone', 'phoneNumber'], variants),
-    queryFirstMatchingDoc(db, 'ai_screenings', ['candidate_phone'], variants),
+    queryScreeningDocsForPhone(db, variants),
   ]);
 
   const primarySnap = dumpSnap || candAppSnap || jobAppSnap;
+  const prevScreeningSnap = screeningLookup?.preferredDoc || null;
+  const pendingScheduledDocs = screeningLookup?.pendingScheduledDocs || [];
   const prevScreeningData = prevScreeningSnap
     ? { id: prevScreeningSnap.id, ...(prevScreeningSnap.data() || {}) }
     : null;
@@ -153,6 +246,7 @@ export async function resolveCandidateAndJobByPhone(db, rawPhone) {
       candidate: null,
       job: null,
       existingScreening: null,
+      pendingScheduledDocs: [],
       teamId: null,
       recruiterId: null,
       recruiterName: null,
@@ -203,6 +297,7 @@ export async function resolveCandidateAndJobByPhone(db, rawPhone) {
       candidate: null,
       job: null,
       existingScreening: prevScreeningData,
+      pendingScheduledDocs: [],
       teamId: null,
       recruiterId: null,
       recruiterName: null,
@@ -210,24 +305,24 @@ export async function resolveCandidateAndJobByPhone(db, rawPhone) {
   }
 
   const resolvedJobId =
+    prevScreeningData?.job_id ||
     candidate.jobId ||
     candidate.interviewId ||
-    prevScreeningData?.job_id ||
     '';
   const job = resolvedJobId ? await resolveJobRecord(db, resolvedJobId).catch(() => null) : null;
 
   const teamId =
+    prevScreeningData?.team_id ||
     candidate.teamId ||
     candidate.primaryRecruiterUID ||
     candidate.parentRecruiterId ||
-    prevScreeningData?.team_id ||
     job?.teamId ||
     job?.recruiterUID ||
     null;
 
   const recruiterId =
-    candidate.recruiterUID ||
     prevScreeningData?.recruiter_id ||
+    candidate.recruiterUID ||
     job?.recruiterUID ||
     teamId ||
     null;
@@ -241,6 +336,7 @@ export async function resolveCandidateAndJobByPhone(db, rawPhone) {
     candidate,
     job,
     existingScreening: prevScreeningData,
+    pendingScheduledDocs,
     teamId,
     recruiterId,
     recruiterName,
@@ -314,6 +410,7 @@ export async function handleInboundOnStartFallback({ db, body = {}, query = {} }
       location: match.existingScreening?.sanitized_context_json?.job_location || null,
     };
     const language = match.existingScreening?.language || 'Auto';
+    const targetMaxDuration = Number(match.existingScreening?.max_duration_seconds) || 240;
     const ctx = buildSanitizedScreeningContext(candidate, job);
     ctx.call_direction = 'inbound';
     ctx.is_new_caller = false;
@@ -323,7 +420,7 @@ export async function handleInboundOnStartFallback({ db, body = {}, query = {} }
       : [];
     if (questions.length === 0) {
       const generated = await generatePersonalizedScreeningQuestions(candidate, job, language, {
-        maxDurationSeconds: 240,
+        maxDurationSeconds: targetMaxDuration,
       }).catch(() => ({ questions: [] }));
       questions = generated.questions || [];
     }
@@ -334,7 +431,7 @@ export async function handleInboundOnStartFallback({ db, body = {}, query = {} }
         ctx,
         questions,
         preferredLanguage: language,
-        maxDurationSeconds: 240,
+        maxDurationSeconds: targetMaxDuration,
       }),
       call_direction: 'inbound',
       channel_direction: 'inbound',
@@ -379,7 +476,7 @@ export async function handleInboundOnStartFallback({ db, body = {}, query = {} }
             bot_contact_identifier: body?.bot_contact_identifier || cfg.agentPhone || null,
             language,
             detected_language: null,
-            max_duration_seconds: 240,
+            max_duration_seconds: targetMaxDuration,
             questions_json: questions,
             sanitized_context_json: ctx,
             call_status: 'in_progress',
@@ -392,7 +489,11 @@ export async function handleInboundOnStartFallback({ db, body = {}, query = {} }
             structured_summary_json: null,
             recording_storage_key: null,
             recording_status: 'pending',
-            consent_status: 'pending',
+            consent_status: 'granted',
+            consent_record_id: match.existingScreening?.consent_record_id || null,
+            match_score: match.existingScreening?.match_score ?? null,
+            prescreen_status: match.existingScreening?.prescreen_status || null,
+            rescheduled_from_id: match.pendingScheduledDocs?.[0]?.id || match.existingScreening?.id || null,
             recruiter_decision: null,
             recruiter_notes: '',
             estimated_cost_inr: 0,
@@ -405,6 +506,9 @@ export async function handleInboundOnStartFallback({ db, body = {}, query = {} }
           },
           { merge: true }
         );
+        if (match.pendingScheduledDocs?.length > 0) {
+          await supersedePendingScheduledCallsOnInbound(db, match.pendingScheduledDocs, docId);
+        }
       }
     }
 
@@ -712,9 +816,9 @@ export async function upsertInboundScreeningFromSarvamPayload({
     sarvam_app_version: Number(sarvamPayload?.app_version) || null,
     bot_contact_identifier: sarvamPayload?.bot_contact_identifier || cfg.agentPhone || null,
     ended_by: sarvamPayload?.ended_by || null,
-    language: sarvamPayload?.language_name || 'Auto',
+    language: sarvamPayload?.language_name || match.existingScreening?.language || 'Auto',
     detected_language: sarvamPayload?.language_name || null,
-    max_duration_seconds: 300,
+    max_duration_seconds: Number(match.existingScreening?.max_duration_seconds) || 300,
     questions_json: Array.isArray(match.existingScreening?.questions_json)
       ? match.existingScreening.questions_json
       : [],
@@ -730,7 +834,10 @@ export async function upsertInboundScreeningFromSarvamPayload({
     structured_summary_json: null,
     recording_storage_key: null,
     recording_status: 'pending',
-    consent_status: 'pending',
+    consent_status: match.existingScreening?.consent_status || 'pending',
+    ...(match.pendingScheduledDocs?.[0]?.id
+      ? { rescheduled_from_id: match.pendingScheduledDocs[0].id }
+      : {}),
     recruiter_decision: null,
     recruiter_notes: '',
     estimated_cost_inr: 0,
@@ -743,6 +850,9 @@ export async function upsertInboundScreeningFromSarvamPayload({
   };
 
   await docRef.set(initialRecord, { merge: true });
+  if (match.pendingScheduledDocs?.length > 0) {
+    await supersedePendingScheduledCallsOnInbound(db, match.pendingScheduledDocs, docId);
+  }
 
   return await processCompletedOrUpdatedAttempt({
     db,
