@@ -54,6 +54,7 @@ import {
   executeDueScheduledScreenings,
   reconcileUnsignedAttemptWebhook,
   saveScheduledScreeningRecord,
+  serializeScreeningForList,
 } from '../api/ai-screening.js';
 import {
   buildInboundDocId,
@@ -2670,4 +2671,76 @@ test('Scenario 34: Sarvam agent variables pass complete JD salary, company info,
   assert.ok(vars.strict_time_limit_prompt.includes('2 to 4 second pauses'));
   assert.ok(!vars.strict_time_limit_prompt.includes('under 18 words'));
   assert.ok(vars.language_check_prompt.includes('never interrupt 2-3s thinking pauses'));
+});
+
+
+test('Scenario 35: serializeScreeningForList keeps table/filter/intake fields and strips multi-MB blobs for fast load', () => {
+  const heavyDoc = {
+    id: 'scr_heavy_1',
+    call_direction: 'inbound',
+    is_new_caller: true,
+    candidate_id: 'cand_1',
+    candidate_name: 'Rohan Sharma',
+    candidate_phone: '+919111222333',
+    candidate_resume_text: 'X'.repeat(18000),
+    job_id: 'job_1',
+    job_title: 'Backend Engineer',
+    call_status: 'completed',
+    call_duration: 120,
+    estimated_cost_inr: 11.8,
+    callback_requested: true,
+    callback_suggested_ms: Date.now() + 3600_000,
+    questions_json: [{ id: 'q1', question: 'Explain event loop' }],
+    transcript_json: Array.from({ length: 20 }, (_, i) => ({
+      turn_id: i + 1,
+      speaker: i % 2 === 0 ? 'ai' : 'candidate',
+      original_text: 'Sample long transcript turn',
+    })),
+    structured_summary_json: { candidate_experience_summary: 'Very long summary' },
+    screening_summary: 'Full narrative',
+    scorecard_json: {
+      overall_score: 8.2,
+      max_score: 10,
+      score_band: 'Strong Match',
+      verdict_headline: 'Strong backend engineer',
+      evaluated_at: '2026-12-10T00:00:00Z',
+      scorer: 'bedrock_mantle',
+      dimensions: [{ key: 'qa_depth', score: 8.5, rationale: 'Long rationale', evidence: ['a', 'b'] }],
+    },
+    extracted_answers_json: {
+      candidate_name: 'Rohan Sharma',
+      desired_job_role: 'Backend Engineer',
+      current_location: 'Pune',
+      current_salary: '14 LPA',
+      expected_salary: '18 LPA',
+      preferred_language: 'Hindi',
+      qa_pairs: [{ question: 'Q1', candidate_answer: 'Huge answer text', answered: true }],
+    },
+    intake_details_json: {
+      caller_name: 'Rohan Sharma',
+      desired_job_role: 'Backend Engineer',
+      current_salary: '14 LPA',
+      expected_salary: '18 LPA',
+    },
+    recording_storage_key: 'private-secret-key',
+    recording_status: 'available',
+    created_at_ms: 1796800000000,
+  };
+
+  const compact = serializeScreeningForList(heavyDoc);
+  assert.equal(compact.id, 'scr_heavy_1');
+  assert.equal(compact.call_direction, 'inbound');
+  assert.equal(compact.is_new_caller, true);
+  assert.equal(compact.has_recording, true);
+  assert.equal(compact.recording_storage_key, undefined);
+  assert.equal(compact.candidate_resume_text, undefined);
+  assert.equal(compact.transcript_json, undefined);
+  assert.equal(compact.questions_json, undefined);
+  assert.equal(compact.structured_summary_json, undefined);
+  assert.equal(compact.scorecard_json.overall_score, 8.2);
+  assert.equal(compact.scorecard_json.score_band, 'Strong Match');
+  assert.equal(compact.scorecard_json.dimensions, undefined);
+  assert.equal(compact.extracted_answers_json.expected_salary, '18 LPA');
+  assert.equal(compact.extracted_answers_json.qa_pairs, undefined);
+  assert.equal(compact.intake_details_json.current_salary, '14 LPA');
 });

@@ -337,9 +337,15 @@ export async function recordDocumentedAiConsent(params: {
   });
 }
 
-export async function getAiScreeningUsage(forceRefresh = false) {
-  const qs = forceRefresh ? '?refresh=1' : '';
-  return apiRequest<AiScreeningUsageResponse>(`/api/ai-screening/usage${qs}`);
+export async function getAiScreeningUsage(
+  options: boolean | { forceRefresh?: boolean; fast?: boolean } = false
+) {
+  const opts = typeof options === 'boolean' ? { forceRefresh: options } : options || {};
+  const params = new URLSearchParams();
+  if (opts.forceRefresh) params.set('refresh', '1');
+  else if (opts.fast) params.set('fast', '1');
+  const qs = params.toString();
+  return apiRequest<AiScreeningUsageResponse>(`/api/ai-screening/usage${qs ? `?${qs}` : ''}`);
 }
 
 export async function updateAiScreeningSettings(payload: Partial<AiScreeningTeamSettings>) {

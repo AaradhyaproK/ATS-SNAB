@@ -487,6 +487,7 @@ export async function processCompletedOrUpdatedAttempt({
     callback_suggested_iso: extractedAnswers?.callback_suggested_iso || null,
     callback_suggested_ms: extractedAnswers?.callback_suggested_ms || null,
     callback_checked: true,
+    intake_checked: true,
     detected_language: detectedLanguage,
     transcript_json: transcriptTurns,
     final_agent_variables: finalVars,
@@ -709,8 +710,9 @@ export async function syncScreeningWithSarvamIfNeeded(
   const needsIntakeBackfill =
     isConnectedCallStatus(status) &&
     String(data.call_direction || '').toLowerCase() === 'inbound' &&
+    data.intake_checked !== true &&
     Array.isArray(data.transcript_json) &&
-    data.transcript_json.length > 0 &&
+    data.transcript_json.some((t) => t?.speaker === 'candidate') &&
     !data.intake_details_json;
 
   if (!needsCallSync && !needsRecordingRetry && !needsScorecardBackfill && !needsCallbackBackfill && !needsIntakeBackfill) {

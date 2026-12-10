@@ -542,6 +542,9 @@ async function fetchAnalyticsEndpoint(pathSegments, { expectBinary = false, appI
       'X-API-Key': cfg.apiKey,
       ...(expectBinary ? { Accept: 'audio/wav, application/octet-stream, */*' } : { Accept: 'application/json' }),
     },
+    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+      ? AbortSignal.timeout(expectBinary ? 6500 : 4500)
+      : undefined,
   });
 
   if (expectBinary) {
@@ -723,21 +726,15 @@ export async function enrichTranscriptTranslations(turns, defaultLanguageLabel =
   const cfg = getSarvamConfig();
   if (!Array.isArray(turns) || turns.length === 0 || !cfg.apiKey) return turns;
 
-  const enriched = [];
-  for (const turn of turns) {
-    if (turn.english_translation) {
-      enriched.push(turn);
-      continue;
-    }
+  const translateSingleTurn = async (turn) => {
+    if (turn.english_translation) return turn;
 
     const langCode = resolveTranslateCode(turn.language || defaultLanguageLabel);
     const hasDevanagari = /[\u0900-\u097F]/.test(turn.original_text);
-    const sourceCode = langCode || (hasDevanagari ? resolveTranslateCode(defaultLanguageLabel) || 'hi-IN' : null);
+    const sourceCode =
+      langCode || (hasDevanagari ? resolveTranslateCode(defaultLanguageLabel) || 'hi-IN' : null);
 
-    if (!sourceCode) {
-      enriched.push(turn);
-      continue;
-    }
+    if (!sourceCode) return turn;
 
     try {
       const clipped = turn.original_text.slice(0, 950);
@@ -755,22 +752,32 @@ export async function enrichTranscriptTranslations(turns, defaultLanguageLabel =
           model: 'mayura:v1',
           mode: 'formal',
         }),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+          ? AbortSignal.timeout(3000)
+          : undefined,
       });
 
       if (res.ok) {
         const data = await res.json().catch(() => null);
         const translated = data?.translated_text ? String(data.translated_text).trim() : null;
-        enriched.push({
+        return {
           ...turn,
           english_translation: translated || null,
-        });
-        continue;
+        };
       }
     } catch {
       // Gracefully keep original text without translation
     }
 
-    enriched.push(turn);
+    return turn;
+  };
+
+  // Batch up to 6 turns concurrently so multi-turn Hindi/Marathi transcripts finish in ~0.3s instead of ~4s+
+  const enriched = [];
+  const batchSize = 6;
+  for (let i = 0; i < turns.length; i += batchSize) {
+    const batchResults = await Promise.all(turns.slice(i, i + batchSize).map(translateSingleTurn));
+    enriched.push(...batchResults);
   }
 
   return enriched;

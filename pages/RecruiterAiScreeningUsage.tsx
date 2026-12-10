@@ -211,6 +211,20 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   const [dialingDue, setDialingDue] = useState<boolean>(false);
   const [dialingRowId, setDialingRowId] = useState<string>('');
   const [syncingRowId, setSyncingRowId] = useState<string>('');
+  const [backgroundSyncing, setBackgroundSyncing] = useState<boolean>(false);
+
+  const usageCacheKey = `ai_screening_usage_v1_${user?.uid || 'anon'}`;
+
+  const persistUsageCache = (data: AiScreeningUsageResponse) => {
+    try {
+      sessionStorage.setItem(
+        usageCacheKey,
+        JSON.stringify({ savedAt: Date.now(), data })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
 
   const { inboundCallsCount, outboundCallsCount } = useMemo(() => {
     const list = usage?.recentCalls || [];
@@ -238,26 +252,36 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
     [usage?.recentCalls]
   );
 
-  const loadUsage = async (options: { silent?: boolean; forceRefresh?: boolean } = {}) => {
+  const loadUsage = async (
+    options: { silent?: boolean; forceRefresh?: boolean; fast?: boolean } = {}
+  ) => {
     const silent = Boolean(options?.silent);
     const forceRefresh = Boolean(options?.forceRefresh);
+    const fast = Boolean(options?.fast) && !forceRefresh;
     if (!silent) {
       setLoading(true);
       setError('');
+    } else {
+      setBackgroundSyncing(true);
     }
     try {
-      const data = await getAiScreeningUsage(forceRefresh);
+      const data = await getAiScreeningUsage({ forceRefresh, fast });
       setUsage(data);
+      persistUsageCache(data);
       if (data.settings?.default_max_duration_seconds) {
         setCallMaxDuration(data.settings.default_max_duration_seconds);
       }
+      return data;
     } catch (err: any) {
       if (!silent) {
         setError(err?.message || 'Unable to load AI Voice Screening usage metrics.');
       }
+      return null;
     } finally {
       if (!silent) {
         setLoading(false);
+      } else {
+        setBackgroundSyncing(false);
       }
     }
   };
@@ -284,8 +308,35 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
   };
 
   useEffect(() => {
-    loadUsage();
-  }, []);
+    let cancelled = false;
+    let hydratedFromCache = false;
+    try {
+      const raw = sessionStorage.getItem(usageCacheKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.data && Date.now() - Number(parsed.savedAt || 0) < 10 * 60_000) {
+          setUsage(parsed.data);
+          setLoading(false);
+          hydratedFromCache = true;
+        }
+      }
+    } catch {
+      // Ignore cache read error
+    }
+
+    (async () => {
+      if (!hydratedFromCache) {
+        await loadUsage({ fast: true });
+      }
+      if (!cancelled) {
+        await loadUsage({ silent: true });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [usageCacheKey]);
 
   // Auto-poll every 3 seconds whenever any recent call is in-flight or awaiting analytics/recording sync
   useEffect(() => {
@@ -1543,12 +1594,17 @@ export const RecruiterAiScreeningUsage: React.FC = () => {
                       <span>Inbound ({inboundCallsCount})</span>
                     </button>
                   </div>
-                  {pendingCallsCount > 0 && (
+                  {pendingCallsCount > 0 ? (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-900 text-[10px] font-extrabold">
                       <span className="size-1.5 rounded-full bg-sky-600 animate-ping" />
                       <span>Live Syncing {pendingCallsCount} active</span>
                     </span>
-                  )}
+                  ) : backgroundSyncing ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#F8F9F5] border border-[#E4E7DC] text-[#575A51] text-[10px] font-bold">
+                      <Loader2 size={10} className="animate-spin text-emerald-600" />
+                      <span>Checking latest calls…</span>
+                    </span>
+                  ) : null}
                 </div>
                 <div className="flex items-center gap-2.5">
                   {hasActiveFilters && (

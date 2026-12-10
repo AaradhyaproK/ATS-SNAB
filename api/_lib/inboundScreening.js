@@ -872,7 +872,7 @@ export async function ingestRecentInboundSarvamAttempts({
   sarvamCfg = null,
   existingDocs = [],
   force = false,
-  lookbackHours = 168,
+  lookbackHours = force ? 168 : 48,
 }) {
   const cfg = sarvamCfg || getSarvamConfig();
   if (!cfg.configured) return [];
@@ -906,31 +906,33 @@ export async function ingestRecentInboundSarvamAttempts({
   const endIso = new Date(nowMs + 120_000).toISOString();
 
   const discoveredInbound = [];
-  for (const appId of uniqueAppIds) {
-    try {
-      const res = await fetchSarvamAttempts({
-        startDatetime: startIso,
-        endDatetime: endIso,
-        page: 1,
-        pageSize: 50,
-        appId,
-      });
-      const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
-      for (const item of items) {
-        if (
-          String(item?.channel_direction || '').trim().toLowerCase() === 'inbound' &&
-          item?.interaction_id
-        ) {
-          discoveredInbound.push({ item, appId });
+  await Promise.all(
+    uniqueAppIds.map(async (appId) => {
+      try {
+        const res = await fetchSarvamAttempts({
+          startDatetime: startIso,
+          endDatetime: endIso,
+          page: 1,
+          pageSize: 50,
+          appId,
+        });
+        const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+        for (const item of items) {
+          if (
+            String(item?.channel_direction || '').trim().toLowerCase() === 'inbound' &&
+            item?.interaction_id
+          ) {
+            discoveredInbound.push({ item, appId });
+          }
         }
+      } catch (err) {
+        console.warn('[InboundScreening] Analytics inbound fetch warning:', err?.message);
       }
-    } catch (err) {
-      console.warn('[InboundScreening] Analytics inbound fetch warning:', err?.message);
-    }
-  }
+    })
+  );
 
   const seenInteractions = new Set();
-  const results = [];
+  const toProcess = [];
 
   for (const { item, appId } of discoveredInbound) {
     const interId = String(item.interaction_id).trim();
@@ -942,26 +944,45 @@ export async function ingestRecentInboundSarvamAttempts({
       const ed = existing.data || {};
       const st = String(ed.call_status || '').toLowerCase();
       const recSt = String(ed.recording_status || '').toLowerCase();
+      const hasCandidateSpeech =
+        Array.isArray(ed.transcript_json) && ed.transcript_json.some((t) => t?.speaker === 'candidate');
       const needsSync =
         force ||
         !isConnectedCallStatus(st) ||
         Boolean(ed.needs_analytics_verify) ||
-        !ed.intake_details_json ||
+        (!ed.intake_checked && !ed.intake_details_json && hasCandidateSpeech) ||
         (recSt === 'processing' && (!ed.recording_next_retry_at_ms || nowMs >= ed.recording_next_retry_at_ms));
       if (!needsSync) continue;
     }
 
-    try {
-      const synced = await upsertInboundScreeningFromSarvamPayload({
-        db,
-        sarvamPayload: item,
-        defaultTeamId: actorTeamId,
-        allowShortRecordingWait: false,
-        appIdOverride: appId,
-      });
-      if (synced) results.push(synced);
-    } catch (err) {
-      console.warn('[InboundScreening] Failed ingesting inbound interaction', interId, err?.message);
+    toProcess.push({ item, appId, interId });
+  }
+
+  const maxBatchItems = force ? 12 : 5;
+  const limited = toProcess.slice(0, maxBatchItems);
+  const results = [];
+  const batchSize = 4;
+
+  for (let i = 0; i < limited.length; i += batchSize) {
+    const chunk = limited.slice(i, i + batchSize);
+    const settled = await Promise.all(
+      chunk.map(async ({ item, appId, interId }) => {
+        try {
+          return await upsertInboundScreeningFromSarvamPayload({
+            db,
+            sarvamPayload: item,
+            defaultTeamId: actorTeamId,
+            allowShortRecordingWait: false,
+            appIdOverride: appId,
+          });
+        } catch (err) {
+          console.warn('[InboundScreening] Failed ingesting inbound interaction', interId, err?.message);
+          return null;
+        }
+      })
+    );
+    for (const s of settled) {
+      if (s) results.push(s);
     }
   }
 

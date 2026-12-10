@@ -223,6 +223,56 @@ function serializeScreeningForClient(docData) {
   };
 }
 
+export function serializeScreeningForList(docData) {
+  const full = serializeScreeningForClient(docData);
+  if (!full) return null;
+  const {
+    candidate_resume_text,
+    transcript_json,
+    questions_json,
+    structured_summary_json,
+    candidate_profile_snapshot,
+    screening_summary,
+    context_summary,
+    ...rest
+  } = full;
+
+  const compactScorecard = rest.scorecard_json
+    ? {
+        overall_score: rest.scorecard_json.overall_score,
+        max_score: rest.scorecard_json.max_score,
+        score_band: rest.scorecard_json.score_band,
+        verdict_headline: rest.scorecard_json.verdict_headline,
+        evaluated_at: rest.scorecard_json.evaluated_at,
+        scorer: rest.scorecard_json.scorer,
+      }
+    : null;
+
+  const compactExtracted = rest.extracted_answers_json
+    ? {
+        candidate_name: rest.extracted_answers_json.candidate_name ?? null,
+        desired_job_role: rest.extracted_answers_json.desired_job_role ?? null,
+        preferred_language: rest.extracted_answers_json.preferred_language ?? null,
+        current_company: rest.extracted_answers_json.current_company ?? null,
+        current_location: rest.extracted_answers_json.current_location ?? null,
+        current_work_summary: rest.extracted_answers_json.current_work_summary ?? null,
+        total_experience: rest.extracted_answers_json.total_experience ?? null,
+        current_salary: rest.extracted_answers_json.current_salary ?? null,
+        expected_salary: rest.extracted_answers_json.expected_salary ?? null,
+        salary_expectation: rest.extracted_answers_json.salary_expectation ?? null,
+        callback_requested: Boolean(rest.extracted_answers_json.callback_requested),
+        callback_time_text: rest.extracted_answers_json.callback_time_text ?? null,
+        callback_suggested_ms: rest.extracted_answers_json.callback_suggested_ms ?? null,
+      }
+    : null;
+
+  return {
+    ...rest,
+    scorecard_json: compactScorecard,
+    extracted_answers_json: compactExtracted,
+  };
+}
+
 function createShareToken() {
   return crypto.randomBytes(16).toString('hex');
 }
@@ -2950,7 +3000,18 @@ async function handleUsage(req, res) {
   const sarvamCfg = getSarvamConfig();
   const { dayKey, monthKey } = getDateKeys();
 
-  const [dailySnap, monthlySnap, recentSnap, sharedInboundSnap, adminInboundSnap, teamSettings] = await Promise.all([
+  const forceInboundSync = req.query?.refresh === '1' || req.query?.sync === '1';
+  const fastMode = req.query?.fast === '1' && !forceInboundSync;
+
+  const [
+    dailySnap,
+    monthlySnap,
+    recentSnap,
+    sharedInboundSnap,
+    adminInboundSnap,
+    teamSettings,
+    sarvamAgentInfo,
+  ] = await Promise.all([
     db.collection('ai_screening_usage_daily').doc(`${actor.teamId}_${dayKey}`).get(),
     db.collection('ai_screening_usage').doc(`${actor.teamId}_${monthKey}`).get(),
     db
@@ -2973,6 +3034,9 @@ async function handleUsage(req, res) {
           .catch(() => ({ docs: [] }))
       : Promise.resolve({ docs: [] }),
     getTeamScreeningSettings(db, actor.teamId),
+    getSarvamAgentRuntimeInfo(sarvamCfg, {
+      forceRefresh: forceInboundSync,
+    }).catch(() => null),
   ]);
 
   const combinedDocMap = new Map();
@@ -2985,58 +3049,59 @@ async function handleUsage(req, res) {
   const syncedById = new Map();
   let hadStatusTransition = false;
 
-  // Automatically dial any overdue scheduled calls on team usage load/poll (15s cooldown guard)
-  const sweepNowMs = Date.now();
-  const hasDueScheduledCalls = Array.from(combinedDocMap.values()).some((d) => {
-    const r = d.data() || {};
-    if (r.call_status !== 'scheduled') return false;
-    if (Number(r.scheduled_for_ms || 0) > sweepNowMs) return false;
-    if (r.last_schedule_error && sweepNowMs - (Number(r.updated_at_ms) || 0) < 120_000) return false;
-    return true;
-  });
+  if (!fastMode) {
+    // Automatically dial any overdue scheduled calls on team usage load/poll (15s cooldown guard)
+    const sweepNowMs = Date.now();
+    const hasDueScheduledCalls = Array.from(combinedDocMap.values()).some((d) => {
+      const r = d.data() || {};
+      if (r.call_status !== 'scheduled') return false;
+      if (Number(r.scheduled_for_ms || 0) > sweepNowMs) return false;
+      if (r.last_schedule_error && sweepNowMs - (Number(r.updated_at_ms) || 0) < 120_000) return false;
+      return true;
+    });
 
-  if (sarvamCfg.configured && hasDueScheduledCalls) {
-    const lastSweepMs = autoDueSweepCooldownMap.get(actor.teamId) || 0;
-    if (sweepNowMs - lastSweepMs >= 15_000) {
-      autoDueSweepCooldownMap.set(actor.teamId, sweepNowMs);
-      const schedRes = await executeDueScheduledScreenings({
-        db,
-        actor,
-        req,
-      }).catch(() => null);
-      if (schedRes?.executed?.length > 0) {
-        for (const item of schedRes.executed) {
-          if (item?.id) {
-            syncedById.set(item.id, item);
-            combinedDocMap.set(item.id, { id: item.id, data: () => item });
-            hadStatusTransition = true;
+    if (sarvamCfg.configured && hasDueScheduledCalls) {
+      const lastSweepMs = autoDueSweepCooldownMap.get(actor.teamId) || 0;
+      if (sweepNowMs - lastSweepMs >= 15_000) {
+        autoDueSweepCooldownMap.set(actor.teamId, sweepNowMs);
+        const schedRes = await executeDueScheduledScreenings({
+          db,
+          actor,
+          req,
+        }).catch(() => null);
+        if (schedRes?.executed?.length > 0) {
+          for (const item of schedRes.executed) {
+            if (item?.id) {
+              syncedById.set(item.id, item);
+              combinedDocMap.set(item.id, { id: item.id, data: () => item });
+              hadStatusTransition = true;
+            }
           }
         }
       }
     }
-  }
 
-  // Automatically discover & ingest recent inbound calls from Sarvam Analytics (channel_direction === 'inbound')
-  const forceInboundSync = req.query?.refresh === '1' || req.query?.sync === '1';
-  if (sarvamCfg.configured) {
-    const ingestedInbound = await ingestRecentInboundSarvamAttempts({
-      db,
-      actorTeamId: actor.teamId,
-      sarvamCfg,
-      existingDocs: Array.from(combinedDocMap.values()),
-      force: forceInboundSync,
-    }).catch(() => []);
+    // Automatically discover & ingest recent inbound calls from Sarvam Analytics (channel_direction === 'inbound')
+    if (sarvamCfg.configured) {
+      const ingestedInbound = await ingestRecentInboundSarvamAttempts({
+        db,
+        actorTeamId: actor.teamId,
+        sarvamCfg,
+        existingDocs: Array.from(combinedDocMap.values()),
+        force: forceInboundSync,
+      }).catch(() => []);
 
-    for (const item of ingestedInbound) {
-      if (item?.id) {
-        syncedById.set(item.id, item);
-        if (!combinedDocMap.has(item.id)) {
-          combinedDocMap.set(item.id, {
-            id: item.id,
-            data: () => item,
-          });
+      for (const item of ingestedInbound) {
+        if (item?.id) {
+          syncedById.set(item.id, item);
+          if (!combinedDocMap.has(item.id)) {
+            combinedDocMap.set(item.id, {
+              id: item.id,
+              data: () => item,
+            });
+          }
+          hadStatusTransition = true;
         }
-        hadStatusTransition = true;
       }
     }
   }
@@ -3045,25 +3110,29 @@ async function handleUsage(req, res) {
     (a, b) => (Number(b.data()?.created_at_ms) || 0) - (Number(a.data()?.created_at_ms) || 0)
   );
 
-  // Sync in-flight or recently unverified calls immediately so /recruiter/ai-screening never lags
+  // Sync in-flight or recently unverified calls only on background/refresh requests so initial load returns immediately
   const nowMs = Date.now();
-  const docsToSync = sortedDocs
-    .filter((d) => {
-      if (syncedById.has(d.id)) return false;
-      const row = d.data() || {};
-      const st = String(row.call_status || '').toLowerCase();
-      const recSt = String(row.recording_status || '').toLowerCase();
-      const recentEnough = nowMs - (Number(row.created_at_ms) || 0) < 48 * 60 * 60 * 1000;
-      if (!recentEnough) return false;
-      return (
-        ACTIVE_CALL_STATUSES.has(st) ||
-        recSt === 'processing' ||
-        (Boolean(row.needs_analytics_verify) && nowMs - (Number(row.created_at_ms) || 0) < 30 * 60_000) ||
-        (st === 'completed' && Array.isArray(row.transcript_json) && row.transcript_json.length > 0 && row.callback_checked !== true) ||
-        (row.call_direction === 'inbound' && Array.isArray(row.transcript_json) && row.transcript_json.length > 0 && !row.intake_details_json)
-      );
-    })
-    .slice(0, 12);
+  const docsToSync = fastMode
+    ? []
+    : sortedDocs
+        .filter((d) => {
+          if (syncedById.has(d.id)) return false;
+          const row = d.data() || {};
+          const st = String(row.call_status || '').toLowerCase();
+          const recSt = String(row.recording_status || '').toLowerCase();
+          const recentEnough = nowMs - (Number(row.created_at_ms) || 0) < 48 * 60 * 60 * 1000;
+          if (!recentEnough) return false;
+          const hasCandidateSpeech =
+            Array.isArray(row.transcript_json) && row.transcript_json.some((t) => t?.speaker === 'candidate');
+          return (
+            ACTIVE_CALL_STATUSES.has(st) ||
+            recSt === 'processing' ||
+            (Boolean(row.needs_analytics_verify) && nowMs - (Number(row.created_at_ms) || 0) < 30 * 60_000) ||
+            (st === 'completed' && hasCandidateSpeech && row.callback_checked !== true) ||
+            (row.call_direction === 'inbound' && hasCandidateSpeech && row.intake_checked !== true && !row.intake_details_json)
+          );
+        })
+        .slice(0, 6);
 
   if (docsToSync.length > 0 && sarvamCfg.configured) {
     const preloadedAttemptsByApp = new Map();
@@ -3151,17 +3220,13 @@ async function handleUsage(req, res) {
     : { calls_initiated: 0, calls_connected: 0, calls_failed: 0, total_duration_seconds: 0, estimated_cost_inr: 0 };
 
   const recentCalls = sortedDocs
-    .map((d) => serializeScreeningForClient(syncedById.get(d.id) || { id: d.id, ...d.data() }))
+    .map((d) => serializeScreeningForList(syncedById.get(d.id) || { id: d.id, ...d.data() }))
     .slice(0, 100);
 
   const monthlyConnected = Number(monthly.calls_connected || 0);
   const monthlyTotalCost = Number(monthly.estimated_cost_inr || 0);
   const avgCostPerCandidate =
     monthlyConnected > 0 ? Number((monthlyTotalCost / monthlyConnected).toFixed(2)) : 0;
-
-  const sarvamAgentInfo = await getSarvamAgentRuntimeInfo(sarvamCfg, {
-    forceRefresh: forceInboundSync,
-  }).catch(() => null);
 
   return res.status(200).json({
     success: true,
