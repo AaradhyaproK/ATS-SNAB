@@ -39,8 +39,6 @@ export default async function handler(req, res) {
     const accessKeyId = (
       process.env.AWS_S3_ACCESS_KEY_ID ||
       process.env.S3_ACCESS_KEY_ID ||
-      process.env.VITE_AWS_S3_ACCESS_KEY_ID ||
-      process.env.VITE_AWS_ACCESS_KEY_ID ||
       process.env.AWS_ACCESS_KEY_ID ||
       ''
     ).replace(/['"]/g, '').trim();
@@ -48,8 +46,6 @@ export default async function handler(req, res) {
     const secretAccessKey = (
       process.env.AWS_S3_SECRET_ACCESS_KEY ||
       process.env.S3_SECRET_ACCESS_KEY ||
-      process.env.VITE_AWS_S3_SECRET_ACCESS_KEY ||
-      process.env.VITE_AWS_SECRET_ACCESS_KEY ||
       process.env.AWS_SECRET_ACCESS_KEY ||
       ''
     ).replace(/['"]/g, '').trim();

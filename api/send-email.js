@@ -37,9 +37,9 @@ export default async function handler(req, res) {
       return res.status(400).json({ success: false, error: 'Subject and htmlContent are required.' });
     }
 
-    // Read server-only environment variables (without VITE_ prefix)
-    const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || process.env.VITE_AWS_ACCESS_KEY_ID || '').replace(/['"]/g, '').trim();
-    const secretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY || process.env.VITE_AWS_SECRET_ACCESS_KEY || '').replace(/['"]/g, '').trim();
+    // Read server-only environment variables (never VITE_ prefixed)
+    const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || process.env.AWS_S3_ACCESS_KEY_ID || '').replace(/['"]/g, '').trim();
+    const secretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY || process.env.AWS_S3_SECRET_ACCESS_KEY || '').replace(/['"]/g, '').trim();
     const region = process.env.AWS_SES_REGION || process.env.AWS_REGION || 'us-east-1';
     const fromEmail = process.env.SES_FROM_EMAIL || 'info@interviewxpert.in';
     const senderName = process.env.SES_SENDER_NAME || 'InterviewXpert';

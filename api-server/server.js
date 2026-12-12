@@ -819,8 +819,8 @@ app.post('/api/send-email', async (req, res) => {
     }
 
     const { SESv2Client, SendEmailCommand } = require('@aws-sdk/client-sesv2');
-    const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || process.env.VITE_AWS_ACCESS_KEY_ID || '').replace(/['"]/g, '').trim();
-    const secretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY || process.env.VITE_AWS_SECRET_ACCESS_KEY || '').replace(/['"]/g, '').trim();
+    const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || process.env.AWS_S3_ACCESS_KEY_ID || '').replace(/['"]/g, '').trim();
+    const secretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY || process.env.AWS_S3_SECRET_ACCESS_KEY || '').replace(/['"]/g, '').trim();
     const region = process.env.AWS_SES_REGION || process.env.AWS_REGION || 'us-east-1';
     const fromEmail = process.env.SES_FROM_EMAIL || 'info@interviewxpert.in';
     const senderName = process.env.SES_SENDER_NAME || 'InterviewXpert';
@@ -888,8 +888,8 @@ app.post('/api/tts-polly', async (req, res) => {
     }
 
     const { PollyClient, SynthesizeSpeechCommand } = require('@aws-sdk/client-polly');
-    const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || process.env.VITE_AWS_ACCESS_KEY_ID || process.env.VITE_AWS_S3_ACCESS_KEY_ID || '').replace(/['"]/g, '').trim();
-    const secretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY || process.env.VITE_AWS_SECRET_ACCESS_KEY || process.env.VITE_AWS_S3_SECRET_ACCESS_KEY || '').replace(/['"]/g, '').trim();
+    const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || process.env.AWS_S3_ACCESS_KEY_ID || '').replace(/['"]/g, '').trim();
+    const secretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY || process.env.AWS_S3_SECRET_ACCESS_KEY || '').replace(/['"]/g, '').trim();
     const region = process.env.AWS_POLLY_REGION || process.env.AWS_REGION || process.env.AWS_S3_REGION || process.env.VITE_AWS_S3_REGION || 'ap-south-1';
 
     if (!accessKeyId || !secretAccessKey) {

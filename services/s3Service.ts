@@ -1,15 +1,4 @@
-const REGION = import.meta.env.VITE_AWS_S3_REGION || 'ap-south-1';
 const BUCKET_NAME = import.meta.env.VITE_AWS_S3_BUCKET_NAME || 'interviewxpert-storage';
-const CLIENT_ACCESS_KEY = (
-  import.meta.env.VITE_AWS_S3_ACCESS_KEY_ID ||
-  import.meta.env.VITE_AWS_ACCESS_KEY_ID ||
-  ''
-).trim();
-const CLIENT_SECRET_KEY = (
-  import.meta.env.VITE_AWS_S3_SECRET_ACCESS_KEY ||
-  import.meta.env.VITE_AWS_SECRET_ACCESS_KEY ||
-  ''
-).trim();
 
 export interface S3FileItem {
   key: string;
@@ -21,7 +10,7 @@ export interface S3FileItem {
 }
 
 export const isS3Configured = (): boolean => {
-  return true; // Supported via secure backend serverless endpoint and direct fallback
+  return true; // Handled strictly via server-side /api/upload-s3 and /api/s3-manage endpoints
 };
 
 export const checkS3Connection = async (): Promise<{ ok: boolean; message: string; configured: boolean }> => {
@@ -38,15 +27,12 @@ export const checkS3Connection = async (): Promise<{ ok: boolean; message: strin
     }
   } catch (_) {}
 
-  if (CLIENT_ACCESS_KEY && CLIENT_SECRET_KEY) {
-    return { ok: true, configured: true, message: 'Connected via direct client credentials' };
-  }
-  return { ok: false, configured: false, message: 'S3 credentials missing in production environment.' };
+  return { ok: false, configured: false, message: 'Serverless S3 endpoint unreachable or credentials missing in server environment.' };
 };
 
 /**
- * Upload blob/file directly to Amazon S3 Bucket via secure serverless endpoint
- * with direct AWS SDK and Cloudinary fallbacks
+ * Upload blob/file to Amazon S3 Bucket via secure serverless endpoint
+ * with Cloudinary multi-cloud fallback (zero AWS credentials in browser bundle)
  */
 export const uploadToS3 = async (
   blob: Blob | File,
@@ -69,9 +55,8 @@ export const uploadToS3 = async (
   const fileExtension = mimeType.split('/')[1]?.split(';')[0] || (resourceType === 'video' ? 'webm' : 'pdf');
   const baseName = customFileName || (blob as File).name || `file_${Date.now()}.${fileExtension}`;
   const cleanName = baseName.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const key = `${folder}${Date.now()}_${cleanName}`;
 
-  // 1. Try Secure Serverless S3 Uploader
+  // 1. Upload via Secure Serverless S3 Endpoint (server-side IAM credentials only)
   try {
     const base64Data = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -105,39 +90,10 @@ export const uploadToS3 = async (
       console.warn("Serverless S3 returned error, falling back:", data.error);
     }
   } catch (serverlessErr: any) {
-    console.warn("Serverless S3 endpoint unreachable, trying client fallback:", serverlessErr);
+    console.warn("Serverless S3 endpoint unreachable, trying Cloudinary fallback:", serverlessErr);
   }
 
-  // 2. Direct AWS S3 Client Fallback (if client keys exist)
-  if (CLIENT_ACCESS_KEY && CLIENT_SECRET_KEY) {
-    try {
-      console.info("Uploading via Direct AWS S3 Client SDK...");
-      const { S3Client, PutObjectCommand } = await import('@aws-sdk/client-s3');
-      const s3Client = new S3Client({
-        region: REGION,
-        credentials: {
-          accessKeyId: CLIENT_ACCESS_KEY,
-          secretAccessKey: CLIENT_SECRET_KEY,
-        },
-      });
-
-      const arrayBuffer = await blob.arrayBuffer();
-      await s3Client.send(new PutObjectCommand({
-        Bucket: BUCKET_NAME,
-        Key: key,
-        Body: new Uint8Array(arrayBuffer),
-        ContentType: mimeType,
-      }));
-
-      const publicUrl = `https://${BUCKET_NAME}.s3.${REGION}.amazonaws.com/${key}`;
-      console.log("✅ Uploaded successfully via Direct AWS S3:", publicUrl);
-      return publicUrl;
-    } catch (directErr) {
-      console.warn("Direct AWS S3 upload failed:", directErr);
-    }
-  }
-
-  // 3. Cloudinary Multi-Cloud Fallback (ensures video/resume is NEVER lost)
+  // 2. Cloudinary Multi-Cloud Fallback (ensures video/resume is NEVER lost)
   try {
     const { uploadToCloudinary } = await import('./api');
     console.warn("Attempting Cloudinary fallback upload...");
@@ -150,7 +106,7 @@ export const uploadToS3 = async (
     console.error("Cloudinary fallback upload failed:", fallbackErr);
   }
 
-  throw new Error("S3 Upload failed: Neither serverless endpoint nor direct AWS credentials available.");
+  throw new Error("Upload failed: Serverless S3 endpoint and Cloudinary fallback were unavailable.");
 };
 
 
@@ -174,56 +130,7 @@ export const listS3Objects = async (prefix?: string): Promise<S3FileItem[]> => {
       }
     }
   } catch (error) {
-    console.warn("Serverless list S3 error, attempting client fallback:", error);
-  }
-
-  // 2. Direct AWS S3 Client Fallback
-  if (CLIENT_ACCESS_KEY && CLIENT_SECRET_KEY) {
-    try {
-      const { S3Client, ListObjectsV2Command } = await import('@aws-sdk/client-s3');
-      const s3 = new S3Client({
-        region: REGION,
-        credentials: {
-          accessKeyId: CLIENT_ACCESS_KEY,
-          secretAccessKey: CLIENT_SECRET_KEY,
-        },
-      });
-
-      const response = await s3.send(new ListObjectsV2Command({
-        Bucket: BUCKET_NAME,
-        Prefix: prefix || '',
-      }));
-
-      const now = new Date();
-      return (response.Contents || []).map((item) => {
-        const key = item.Key || '';
-        const size = item.Size || 0;
-        const lastModified = item.LastModified ? new Date(item.LastModified) : now;
-        const ageInDays = Math.floor((now.getTime() - lastModified.getTime()) / (1000 * 3600 * 24));
-
-        let category: any = 'Other';
-        if (key.startsWith('videos/') || key.endsWith('.webm') || key.endsWith('.mp4')) {
-          category = 'Video';
-        } else if (key.startsWith('resumes/') || key.endsWith('.pdf') || key.endsWith('.docx')) {
-          category = 'Resume';
-        } else if (key.startsWith('images/') || key.endsWith('.png') || key.endsWith('.jpg')) {
-          category = 'Image';
-        } else if (key.startsWith('audio/') || key.endsWith('.mp3') || key.endsWith('.wav')) {
-          category = 'Audio';
-        }
-
-        return {
-          key,
-          url: `https://${BUCKET_NAME}.s3.${REGION}.amazonaws.com/${key}`,
-          size,
-          lastModified,
-          category,
-          ageInDays,
-        };
-      });
-    } catch (directErr) {
-      console.error("Direct S3 List Objects error:", directErr);
-    }
+    console.warn("Serverless list S3 error:", error);
   }
 
   return [];
@@ -259,38 +166,7 @@ export const deleteS3Objects = async (keys: string[]): Promise<number> => {
       }
     }
   } catch (error) {
-    console.warn("Serverless bulk delete error, attempting client fallback:", error);
-  }
-
-  // 2. Direct AWS S3 Client Fallback
-  if (CLIENT_ACCESS_KEY && CLIENT_SECRET_KEY) {
-    try {
-      const { S3Client, DeleteObjectsCommand, DeleteObjectCommand } = await import('@aws-sdk/client-s3');
-      const s3 = new S3Client({
-        region: REGION,
-        credentials: {
-          accessKeyId: CLIENT_ACCESS_KEY,
-          secretAccessKey: CLIENT_SECRET_KEY,
-        },
-      });
-
-      if (keys.length === 1) {
-        await s3.send(new DeleteObjectCommand({
-          Bucket: BUCKET_NAME,
-          Key: keys[0],
-        }));
-      } else {
-        await s3.send(new DeleteObjectsCommand({
-          Bucket: BUCKET_NAME,
-          Delete: {
-            Objects: keys.map((k) => ({ Key: k })),
-          },
-        }));
-      }
-      return keys.length;
-    } catch (directDeleteErr) {
-      console.error("Direct S3 delete error:", directDeleteErr);
-    }
+    console.warn("Serverless bulk delete error:", error);
   }
 
   return 0;
